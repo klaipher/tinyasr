@@ -11,6 +11,10 @@ crate-type = ["rlib", "staticlib"]
 default = ["std"]
 std = []
 c-api = []
+# Apple targets only (ignored elsewhere): f32 products (`Packed`: attention, f32 weights, Silero VAD) on Accelerate's
+# cblas_sgemm, which runs on the CPU's matrix unit (AMX, SME) instead of the NEON kernel. The host links
+# Accelerate.framework. Results agree with the NEON kernel to float rounding, not bit for bit.
+accelerate = []
 
 [dependencies]
 

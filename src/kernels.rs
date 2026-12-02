@@ -1,5 +1,6 @@
 //! Matrix kernels. Float: the micro-kernel is explicit NEON on aarch64; elsewhere it is written so LLVM
-//! auto-vectorizes it (SIMD128 on wasm, SSE on x86-64). Integer weights (`Quant`): see below.
+//! auto-vectorizes it (SIMD128 on wasm, SSE on x86-64); with the `accelerate` feature on Apple targets, `Packed`
+//! products go to Accelerate instead (`accelerate.rs`). Integer weights (`Quant`): see below.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -19,16 +20,27 @@ const MB: usize = 64; // rows per cache block
 #[cfg(target_arch = "x86_64")]
 const SMALL: usize = 16;
 
+#[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+mod accelerate;
+
 /// Right-hand matrix packed into panels of NR output columns, k-major inside a panel, so the
-/// micro-kernel reads NR contiguous weights per k step (outer-product form, no reductions).
+/// micro-kernel reads NR contiguous weights per k step (outer-product form, no reductions). With Accelerate: the
+/// n x k rows as given.
 pub struct Packed {
     pub n: usize,
     pub k: usize,
-    data: Vec<f32>, // ceil(n / NR) panels x k x NR, zero-padded
+    data: Vec<f32>, // ceil(n / NR) panels x k x NR, zero-padded (Accelerate: n x k)
 }
 
 impl Packed {
     /// From b (n x k): row j holds the weights of output column j (PyTorch Linear layout).
+    #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+    pub fn from_rows(b: &[f32], n: usize, k: usize) -> Packed {
+        Packed { n, k, data: b[..n * k].to_vec() }
+    }
+
+    /// From b (n x k): row j holds the weights of output column j (PyTorch Linear layout).
+    #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
     pub fn from_rows(b: &[f32], n: usize, k: usize) -> Packed {
         let mut data = vec![0.0; n.div_ceil(NR) * k * NR];
         for j in 0..n {
@@ -40,6 +52,7 @@ impl Packed {
         Packed { n, k, data }
     }
 
+    #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
     fn panel(&self, i: usize) -> &[f32] {
         &self.data[i * self.k * NR..(i + 1) * self.k * NR]
     }
@@ -60,8 +73,14 @@ pub fn gemm_into(a: &[f32], m: usize, b: &Packed, bias: Option<&[f32]>, out: &mu
     gemm_rows(&a[..m * b.k], b, bias, out);
 }
 
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
     blocked(a, b, bias, out);
+}
+
+#[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
+    accelerate::gemm_rows(a, &b.data, b.n, b.k, bias, out);
 }
 
 /// Weights as panels of NR output columns, k-major inside a panel (see `Packed`).
@@ -76,6 +95,7 @@ trait Panels {
     }
 }
 
+#[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
 impl Panels for Packed {
     fn n(&self) -> usize {
         self.n
@@ -3523,6 +3543,32 @@ mod tests {
                     let mut got = vec![0f32; k * NR];
                     unsafe { x86::widen8(int4, &w, &s, k, g, &mut got, c0) };
                     assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "widen8 k{k} g{g} int4 {int4}");
+                }
+            }
+        }
+    }
+
+    /// `gemm` / `gemm_into` against the f64 product, for the shape classes a pass uses: one row (decoding), fewer rows
+    /// than a micro-tile, columns not a multiple of the panel width, k from 1 up (attention's head dims, VAD's taps).
+    #[test]
+    fn gemm_matches_the_reference() {
+        let mut seed = 13;
+        for &(m, n, k) in &[(1, 37, 64), (3, 5, 7), (6, 16, 16), (7, 1, 3), (37, 50, 64), (130, 17, 1), (65, 384, 384), (250, 250, 32)] {
+            let a: Vec<f32> = (0..m * k).map(|_| rnd(&mut seed)).collect();
+            let w: Vec<f32> = (0..n * k).map(|_| rnd(&mut seed)).collect(); // n x k
+            let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
+            let packed = Packed::from_rows(&w, n, k);
+            for b in [None, Some(&bias[..])] {
+                let got = gemm(&a, m, &packed, b);
+                let mut into = vec![f32::NAN; m * n]; // written whole
+                gemm_into(&a, m, &packed, b, &mut into);
+                assert!(got == into, "m{m} n{n} k{k}");
+                for i in 0..m {
+                    for j in 0..n {
+                        let want = (0..k).map(|p| a[i * k + p] as f64 * w[j * k + p] as f64).sum::<f64>() + b.map_or(0.0, |b| b[j] as f64);
+                        let g = got[i * n + j] as f64;
+                        assert!((g - want).abs() <= 1e-6 * k as f64 + 1e-6, "m{m} n{n} k{k} ({i}, {j}): {g} vs {want}");
+                    }
                 }
             }
         }
