@@ -1,26 +1,41 @@
 # tinyasr (Nanogram fork) changelog
 
 Branch `nanogram`, the tinyasr Nanogram builds (iOS; macOS and Android adopt it with their own upstream syncs). Base:
-dkaraush/tinyasr 58acbfd (Telegram-iOS 13.5's pin, library version 6). How we differ from upstream:
+dkaraush/tinyasr 58acbfd (Telegram-iOS 13.5's pin, library version 6), merged on 2026-12-07 with upstream 5144cc9 (Telegram-Android 13.4.4's pin, library version 7). How we differ from upstream:
 [NANOGRAM-CHANGES.md](NANOGRAM-CHANGES.md).
 
-Newest first. Fork-only commits; entries for new work go on top under `## Unreleased`, then move under their date and
-head commit when the app repositories pin them. Commits that change only these two records files get no entry.
+Newest first. Fork-only commits; entries for new work go on top under `## Unreleased
 
-## Unreleased
+Source: branch `nanogram` on upstream 5144cc9 (library version 7; Telegram-Android 13.4.4's pin), merged with a merge
+commit (no rebase, no force), with the records commit on top. Not pinned by an app yet. Owner decision 2026-12-07:
+tinyasr moves to library version 7 on iOS, Mac and Android together. This reverses the 2026-12-02 decision to keep
+version 6 (and 2026-12-03's, which took only 5144cc9 onto version 6).
 
-Source: branch `nanogram` @ ce7e2e1 on upstream 58acbfd (library version 6), with the records commit on top. Not
-pinned by an app yet.
-
-- ce7e2e1 Live dictation: words that were just finalised no longer show a second time, or leave a piece of a word
-  hanging, after the second pass freezes them. Upstream fix 5144cc9 ("fix bug of streaming words hanging after second
-  pass", 2026-12-03), taken with `git cherry-pick -x` onto version 6; `src/session.rs` only, changed lines identical to
-  upstream's. How: the session keeps the last three frozen words (end time, normalised text); when no open words are
-  left, stream words within 0.8 s of the last frozen word that repeat them are dropped, as was done before only for
-  the open words. A stream word of two or more characters that is a prefix of one of those words, or starts with one,
-  now also counts as a repeat (a piece like "дума" after "думаешь?"). Telegram-Android 13.4.4 (7407) ships this fix
-  (its tinyasr pin is 5144cc9). The version 7 models and the language-model changes upstream made around it are not
-  taken; the library version stays 6.
+- Merge of upstream 5144cc9 (`git merge`, no conflicts; our cherry-pick ce7e2e1 of the same change merged trivially).
+  What version 7 brings (21 files, +704/-70 against 58acbfd, models and wasm builds included):
+  - Library version 7: `tinyasr_version()` returns 7. Reads TZF7 model files (optional per-model VAD thresholds
+    `"vad_on"` / `"vad_off"`, defaults 0.5 / 0.35; `vad_off` defaults to 0.7 x `vad_on` when only `vad_on` is set;
+    values outside [0, 1], NaN, or `vad_off > vad_on` are refused) and still reads TZF1 to TZF6.
+  - Silero VAD v5 or v6 (`silero_vad.onnx`; v6 names its 16 kHz weights with the prefix `16k/`).
+  - C API: `tinyasr_session_new(m, langs, start_lang, clock, beam, int low_cpu)` gains a last argument `low_cpu`
+    (non-zero: less CPU on low and mid-range devices). Rust: `Options::low_cpu` (default false). Nothing else in
+    `include/tinyasr.h` changed (checked with `git diff 95bf70a HEAD -- include/tinyasr.h`).
+  - `low_cpu`: the end-of-turn head runs once per pause on a 10 s window (30 s otherwise), its time counts against the
+    re-decode budget; mid-sentence live refreshes use greedy decoding (sentence end and finish use the beam); periodic
+    re-decodes are spaced twice as far apart; the gap after a re-decode is 3x its time (2x otherwise).
+  - Sessions drop the streaming pass for good when it cannot keep up (streaming alone over 55% of real time after 1 s of
+    audio, or a re-decode over 0.45 of real time) and rely on the second pass.
+  - ARMv7 NEON kernels for 32-bit Android and Linux (`src/kernels.rs`, inline asm, MR 2); `TINYASR_KERNEL` /
+    `INT8_DOT` environment switches on that target. No change on Apple or x86-64.
+  - Models: new `zh.tzf.gz`, `tr-az.tzf.gz`, `hi-mr-ur.tzf.gz`; `ar.tzf.gz` retrained (the Arabic model sets ultra-soft
+    VAD thresholds 0.10 / 0.06); `silero_vad.onnx.gz` updated; web demo and wasm builds rebuilt.
+  - Our Accelerate commit (901eb45) is untouched and still applies: the `Packed` f32 products still go to
+    `cblas_sgemm` on Apple with the feature on; upstream's ARMv7 kernel is gated to ARM Android/Linux, so the two do
+    not meet. Checked on the host (rustc 1.100.0): `cargo check --features c-api,std` with and without `accelerate`
+    (both clean) and `cargo test --features c-api,std,accelerate --lib vad_thresholds` (1 passed). The ARMv7 path
+    and the full model-based tests were not run here.
+- Consumers must follow: pass the new `low_cpu` argument to `tinyasr_session_new`, and take the version 7 model files
+  from the server (a version 6 library refuses TZF7 files, a version 7 library reads TZF6 files).
 
 ## 2026-12-02 - 901eb45
 

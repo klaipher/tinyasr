@@ -1,28 +1,25 @@
 # How this tinyasr differs from upstream
 
 Upstream: https://github.com/dkaraush/tinyasr. Base: 58acbfd ("Merge pull request #3 from biglinux/x86-avx-level",
-2026-11-24, library version 6), the commit Telegram-iOS 13.5 pins. Ours: branch `nanogram`, two code commits over the
-base, our Accelerate commit and one upstream fix taken back (4 files, +130/-9, checked 2026-12-06 with
-`git diff 58acbfd..nanogram --stat`, these two records files left out).
+2026-11-24, library version 6), the commit Telegram-iOS 13.5 pins; merged on 2026-12-07 with upstream 5144cc9 (library
+version 7, Telegram-Android 13.4.4's pin). Ours: branch `nanogram`; against upstream 5144cc9 one code commit is left, our Accelerate commit (3 files, +108/-3,
+checked 2026-12-07 with `git diff 5144cc9..nanogram --stat`, these two records files left out).
 The fork's `main` follows upstream's and carries none of our code. History: [CHANGELOG.md](CHANGELOG.md). Format:
 `docs/fork-records.md` in klaipher/nanogram. Consumer: Nanogram iOS (`third-party/tinyasr/tinyasr`, built by its
 `third-party/tinyasr/BUILD`); macOS and Android adopt it with their own upstream syncs. Manifest:
 `shared-libraries.json` in klaipher/nanogram-deps (`kind: fork`, branch `nanogram`).
 
-### Library version 6 on upstream's 58acbfd
-- What: the branch is based on 58acbfd (library version 6, the version the app reports through `tinyasr_version()`
-  when it asks the server for models), not on upstream's current `main` (version 7 from 890dcd1, 2026-11-30; version
-  9 at e4faba5, 2026-12-06).
-- Why: Telegram-iOS 13.5 pins 58acbfd and the owner kept version 6 (2026-12-02/03); versions 7 and later are not
-  taken. Upstream fixes that matter on version 6 are taken back one by one (entries below). 58acbfd is on upstream's
-  `main` (reached through the merge e034289, 2026-11-25; `git merge-base --is-ancestor 58acbfd upstream/main`
-  succeeds, checked 2026-12-06 on a full clone); this branch also keeps every commit the apps pinned reachable.
-- Where: the branch's base.
+### Library version 7 on upstream's 5144cc9
+- What: the branch merges upstream 5144cc9 (library version 7: TZF7 models, Silero VAD v5/v6, `low_cpu` in
+  `tinyasr_session_new`, ARMv7 kernels; details in CHANGELOG.md) into the version 6 base 58acbfd. 58acbfd stays reachable.
+- Why: owner decision 2026-12-07, tinyasr moves to library version 7 on iOS, Mac and Android together (one source,
+  ALWAYS TAKE UPSTREAM). This REVERSES the 2026-12-02/03 decision to keep version 6 and take upstream fixes one by one.
+- Where: the merge commit on `nanogram` (2026-12-07). No conflicts.
 - Upstream: no (a choice of base, not a change).
-- Sync: when Telegram-iOS moves its pin, merge the new upstream commit INTO `nanogram`, never rebase: the branch only
-  fast-forwards, so pinned commits stay reachable (`check_shared.py` in klaipher/nanogram-deps checks the app's pin is
-  on `origin/nanogram`). `tools/dev/upstream-sync` in klaipher/nanogram reports whether upstream's pin is in
-  `nanogram`. The Accelerate commit also applies cleanly onto bcf0eb1.
+- Sync: merge the new upstream commit INTO `nanogram`, never rebase: the branch only fast-forwards, so pinned commits
+  stay reachable (`check_shared.py` in klaipher/nanogram-deps checks the app's pin is on `origin/nanogram`).
+  `tools/dev/upstream-sync` in klaipher/nanogram reports whether upstream's pin is in `nanogram`. The Accelerate
+  commit applies on version 7 unchanged.
 
 ### Accelerate for the f32 products (cargo feature `accelerate`)
 - What: with the feature on an Apple target, the `Packed` f32 products (attention's Q K^T and weights x V, the f32
@@ -46,18 +43,6 @@ The fork's `main` follows upstream's and carries none of our code. History: [CHA
   probability differs from one thread's in the third decimal (`TinyLibrariesTests.testAStreamOnThreadsWritesAsOnOne`
   compares it to 0.01).
 
-### Upstream fix on version 6: stream words after a freeze (upstream 5144cc9)
-- What: when the second pass freezes the open words and none are left open, the live tail no longer shows the
-  stream's late copy of the last frozen words, or a piece of one (e.g. "дума" after "думаешь?"). The session keeps the
-  last three frozen words (end time, normalised text) in `last_frozen`; stream words within 0.8 s of the last of them
-  that repeat them are dropped, as was done before only for the open words. A stream word of two or more characters
-  that is a prefix of one of the last words, or starts with one, also counts as a repeat (for the open words too).
-- Why: live dictation left doubled or hanging words after a sentence was finalised. Telegram-Android 13.4.4 (7407)
-  ships the fix (its tinyasr pin is 5144cc9).
-- Where: ce7e2e1 (`git cherry-pick -x` of upstream 5144cc9, 2026-12-03), `src/session.rs` only; the changed lines are
-  identical to upstream's.
-- Upstream: yes (upstream's own commit; it differs here only by sitting on version 6).
-- Sync: when the base moves to an upstream commit that contains 5144cc9 the difference is gone; delete this entry. If
-  that merge conflicts in `src/session.rs` (the `Session` fields, where upstream also added `skip_stream`,
-  `stream_secs` and `stream_aud`), take upstream's text; `git diff <new base>..nanogram -- src/session.rs` is then
-  empty. No library test covers it.
+### Upstream fix: stream words after a freeze (upstream 5144cc9)
+- Taken on 2026-12-03 as a cherry-pick (ce7e2e1) onto version 6, now part of upstream's own history through the
+  2026-12-07 merge; no difference to upstream is left here (`git diff 5144cc9..nanogram -- src/session.rs` is empty).
