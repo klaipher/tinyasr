@@ -1,21 +1,22 @@
 # How this tinyasr differs from upstream
 
 Upstream: https://github.com/dkaraush/tinyasr. Base: 58acbfd ("Merge pull request #3 from biglinux/x86-avx-level",
-2026-11-24, library version 6), the commit Telegram-iOS 13.5 pins. Ours: branch `nanogram`, one code commit over the
-base (3 files, +108/-3, checked 2026-12-03 with `git diff 58acbfd..nanogram --stat`, these two records files left out).
+2026-11-24, library version 6), the commit Telegram-iOS 13.5 pins. Ours: branch `nanogram`, two code commits over the
+base, our Accelerate commit and one upstream fix taken back (4 files, +130/-9, checked 2026-12-06 with
+`git diff 58acbfd..nanogram --stat`, these two records files left out).
 The fork's `main` follows upstream's and carries none of our code. History: [CHANGELOG.md](CHANGELOG.md). Format:
 `docs/fork-records.md` in klaipher/nanogram. Consumer: Nanogram iOS (`third-party/tinyasr/tinyasr`, built by its
 `third-party/tinyasr/BUILD`); macOS and Android adopt it with their own upstream syncs. Manifest:
 `shared-libraries.json` in klaipher/nanogram-deps (`kind: fork`, branch `nanogram`).
 
-### Library version 6, kept after upstream's history rewrite
+### Library version 6 on upstream's 58acbfd
 - What: the branch is based on 58acbfd (library version 6, the version the app reports through `tinyasr_version()`
-  when it asks the server for models), not on upstream's current `main` (version 7).
-- Why: on 2026-12-02 upstream rewrote its history: its `main` became one commit without a parent, bcf0eb1 (version 7:
-  58acbfd's tree plus new packs, TZF7 model files and Silero VAD v6; 17 files), with 166da6b on top since. No upstream
-  ref reaches 58acbfd any more, so a fresh clone of upstream gets it only while GitHub keeps the unreachable object;
-  this branch keeps it, and every commit the apps pinned, reachable. The owner kept version 6 (2026-12-02/03); version
-  7 is not taken.
+  when it asks the server for models), not on upstream's current `main` (version 7 from 890dcd1, 2026-11-30; version
+  9 at e4faba5, 2026-12-06).
+- Why: Telegram-iOS 13.5 pins 58acbfd and the owner kept version 6 (2026-12-02/03); versions 7 and later are not
+  taken. Upstream fixes that matter on version 6 are taken back one by one (entries below). 58acbfd is on upstream's
+  `main` (reached through the merge e034289, 2026-11-25; `git merge-base --is-ancestor 58acbfd upstream/main`
+  succeeds, checked 2026-12-06 on a full clone); this branch also keeps every commit the apps pinned reachable.
 - Where: the branch's base.
 - Upstream: no (a choice of base, not a change).
 - Sync: when Telegram-iOS moves its pin, merge the new upstream commit INTO `nanogram`, never rebase: the branch only
@@ -44,3 +45,19 @@ The fork's `main` follows upstream's and carries none of our code. History: [CHA
   (`ChatInputDictationEngineTests`) runs the real models on it: with the feature, a threaded stream's end-of-utterance
   probability differs from one thread's in the third decimal (`TinyLibrariesTests.testAStreamOnThreadsWritesAsOnOne`
   compares it to 0.01).
+
+### Upstream fix on version 6: stream words after a freeze (upstream 5144cc9)
+- What: when the second pass freezes the open words and none are left open, the live tail no longer shows the
+  stream's late copy of the last frozen words, or a piece of one (e.g. "дума" after "думаешь?"). The session keeps the
+  last three frozen words (end time, normalised text) in `last_frozen`; stream words within 0.8 s of the last of them
+  that repeat them are dropped, as was done before only for the open words. A stream word of two or more characters
+  that is a prefix of one of the last words, or starts with one, also counts as a repeat (for the open words too).
+- Why: live dictation left doubled or hanging words after a sentence was finalised. Telegram-Android 13.4.4 (7407)
+  ships the fix (its tinyasr pin is 5144cc9).
+- Where: ce7e2e1 (`git cherry-pick -x` of upstream 5144cc9, 2026-12-03), `src/session.rs` only; the changed lines are
+  identical to upstream's.
+- Upstream: yes (upstream's own commit; it differs here only by sitting on version 6).
+- Sync: when the base moves to an upstream commit that contains 5144cc9 the difference is gone; delete this entry. If
+  that merge conflicts in `src/session.rs` (the `Session` fields, where upstream also added `skip_stream`,
+  `stream_secs` and `stream_aud`), take upstream's text; `git diff <new base>..nanogram -- src/session.rs` is then
+  empty. No library test covers it.
