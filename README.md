@@ -30,22 +30,26 @@ WER %, second pass (beam 4) / streaming (greedy)
 | `en-ru-uk` (63M) | 31.9 MiB | English | 7.62 / 10.46 | 13.53 / 17.54 |
 |  |  | Russian | 5.47 / 7.22 | 4.89 / 7.04 |
 |  |  | Ukrainian | 6.13 / 8.22 | 7.78 / 10.29 |
-| `en-es-it-pt` (62M) | 30.7 MiB | English | 9.05 / 11.29 | 14.08 / 17.96 |
-|  |  | Spanish | 5.15 / 6.53 | 7.82 / 10.26 |
+| `en-es-it-pt` (62M) | 30.7 MiB | Spanish | 5.15 / 6.53 | 7.82 / 10.26 |
 |  |  | Italian | 4.90 / 6.33 | 8.64 / 10.97 |
 |  |  | Portuguese | 6.63 / 8.15 | 6.63 / 8.48 |
 | [`uz`](#uzbek-kotib) (64M) | 32.6 MiB | Uzbek (Latin) | 10.06 / 12.95 | 7.05 / 9.32 |
 |  |  | Uzbek (Mixed) | 9.69 / 12.67 | 6.81 / 9.24 |
 |  |  | Uzbek (Cyrillic) | 9.95 / 12.86 | 6.93 / 9.36 |
 | `en-fa` (60M) | 28.7 MiB | Persian | 5.87 / 7.23 | 14.29 / 15.98 |
-|  |  | English | 9.97 / 11.04 | 16.26 / 18.06 |
 | `en-km` (60M) | 28.7 MiB | Khmer (CER) | 8.21 / 9.95 | — |
-|  |  | English | 9.41 / 11.69 | 15.02 / 18.93 |
-| `ar` (62M) | 29.9 MiB | Arabic | 5.24 / 6.54 | 7.96 / 9.51 |
+| `ar` (62M) | 29.8 MiB | Arabic | 4.73 / 5.21 | 5.95 / 6.53 |
 | `id-ms` (62M) | 29.9 MiB | Indonesian | 5.59 / 7.54 | 5.61 / 10.19 |
 |  |  | Malay | 7.98 / 10.01 | — |
 | `fr-de` (62M) | 30.8 MiB | French | 8.35 / 9.82 | 13.63 / 15.21 |
 |  |  | German | 6.88 / 7.96 | 9.30 / 10.20 |
+| `zh` (67M) | 35.5 MiB | Chinese (Simplified) (CER) | 9.16 | 12.57 |
+|  |  | Chinese (Traditional) (CER) | 9.04 | — |
+| `tr-az` (62M) | 29.9 MiB | Turkish | 7.72 / 9.12 | 9.19 / 11.03 |
+|  |  | Azerbaijani | 10.47 / 12.15 | 8.97 / 10.33 |
+| `hi-mr-ur` (62M) | 30.4 MiB | Hindi | 10.70 / 12.51 | 11.62 / 17.36 |
+|  |  | Marathi | 19.09 / 20.22 | 17.97 / 19.36 |
+|  |  | Urdu | 13.72 / 15.07 | 13.14 / 17.27 |
 
 ### License
 

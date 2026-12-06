@@ -64,12 +64,13 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// Beam width of the full-context pass unless the host sets one ([`Options::beam`], [`Transcription::new`]); 1 is greedy.
 pub const DEFAULT_BEAM: usize = 4;
 
-/// Version of the library (its API and the model files it reads: TZF6, whose languages carry their writing rules
+/// Version of the library (its API and the model files it reads: TZF7, which may set per-model VAD thresholds
+/// `"vad_on"` / `"vad_off"`, plus Silero VAD v5 and v6 support; TZF6, whose languages carry their writing rules
 /// (timed units per character for Chinese, its own sentence ends); TZF5, which may give the first token block to the
 /// first language alone (a model without English); TZF4, TZF3 plus a per-language decoder vector so a dialect code
 /// shapes the output; TZF3, which names its languages; the older TZF1/TZF2); C: `tinyasr_version()`.
 pub fn version() -> u32 {
-    6
+    7
 }
 
 /// The languages a recognition may use, as the host allows them (codes, any case: BCP 47 tags are case-insensitive;
@@ -111,7 +112,7 @@ pub struct Files<'a> {
     /// The recognizer (.tzf, uncompressed). If it has no end-of-turn head (`eou_head.*`, v5.6 on), a sentence ends
     /// only after 1.6 s of silence.
     pub asr: &'a [u8],
-    /// silero_vad.onnx (v5).
+    /// silero_vad.onnx (v5 or v6).
     pub vad: &'a [u8],
 }
 
@@ -212,10 +213,13 @@ pub struct Options {
     /// Beam width of the full-context pass (re-decodes of the open sentence); 1: greedy (fastest). Streaming text is
     /// always greedy.
     pub beam: usize,
+    /// Save CPU in live sessions (for low/mid-range devices): run the end-of-turn head once per pause on a shorter
+    /// window, count its time against the re-decode budget, and space out periodic re-decodes.
+    pub low_cpu: bool,
 }
 
 impl Default for Options {
     fn default() -> Options {
-        Options { start_lang: String::new(), clock: None, decode_rtf: 0.1, beam: DEFAULT_BEAM }
+        Options { start_lang: String::new(), clock: None, decode_rtf: 0.1, beam: DEFAULT_BEAM, low_cpu: false }
     }
 }
