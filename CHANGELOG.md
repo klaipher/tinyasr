@@ -9,9 +9,6 @@ through the iOS core (`scripts/build-on-device-speech.sh`); Android `TMessagesPr
 Newest first. Fork-only commits; entries for new work go on top under `## Unreleased`, then move under their date and
 head commit when the app repositories pin them. Commits that change only these two records files get no entry.
 
-## Unreleased`, then move under their date and
-head commit when the app repositories pin them. Commits that change only these two records files get no entry.
-
 ## Unreleased
 
 Source: branch `nanogram` on upstream 5144cc9 (library version 7; Telegram-Android 13.4.4's pin), merged with a merge
