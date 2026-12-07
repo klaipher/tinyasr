@@ -1,18 +1,22 @@
 # tinyasr (Nanogram fork) changelog
 
 Branch `nanogram`, the tinyasr Nanogram builds (iOS; macOS and Android adopt it with their own upstream syncs). Base:
-dkaraush/tinyasr 58acbfd (Telegram-iOS 13.5's pin, library version 6), merged on 2026-12-07 with upstream 5144cc9 (Telegram-Android 13.4.4's pin, library version 7). How we differ from upstream:
+dkaraush/tinyasr 58acbfd (Telegram-iOS 13.5's pin, library version 6), merged on 2026-12-07 with upstream 5144cc9
+(Telegram-Android 13.4.4's pin, library version 7). How we differ from upstream:
 [NANOGRAM-CHANGES.md](NANOGRAM-CHANGES.md).
 
-Newest first. Fork-only commits; entries for new work go on top under `## Unreleased
+Newest first. Fork-only commits; entries for new work go on top under `## Unreleased`, then move under their date and
+head commit when the app repositories pin them. Commits that change only these two records files get no entry.
+
+## Unreleased
 
 Source: branch `nanogram` on upstream 5144cc9 (library version 7; Telegram-Android 13.4.4's pin), merged with a merge
-commit (no rebase, no force), with the records commit on top. Not pinned by an app yet. Owner decision 2026-12-07:
+commit (no rebase, no force), with the records commit on top (a merge with git's default message, e84f890). Not pinned by an app yet. Owner decision 2026-12-07:
 tinyasr moves to library version 7 on iOS, Mac and Android together. This reverses the 2026-12-02 decision to keep
 version 6 (and 2026-12-03's, which took only 5144cc9 onto version 6).
 
 - Merge of upstream 5144cc9 (`git merge`, no conflicts; our cherry-pick ce7e2e1 of the same change merged trivially).
-  What version 7 brings (21 files, +704/-70 against 58acbfd, models and wasm builds included):
+  What version 7 brings (19 files, +596/-67: `git diff --stat 58acbfd 5144cc9`, models and wasm builds included):
   - Library version 7: `tinyasr_version()` returns 7. Reads TZF7 model files (optional per-model VAD thresholds
     `"vad_on"` / `"vad_off"`, defaults 0.5 / 0.35; `vad_off` defaults to 0.7 x `vad_on` when only `vad_on` is set;
     values outside [0, 1], NaN, or `vad_off > vad_on` are refused) and still reads TZF1 to TZF6.

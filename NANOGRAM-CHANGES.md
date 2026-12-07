@@ -1,25 +1,14 @@
 # How this tinyasr differs from upstream
 
-Upstream: https://github.com/dkaraush/tinyasr. Base: 58acbfd ("Merge pull request #3 from biglinux/x86-avx-level",
-2026-11-24, library version 6), the commit Telegram-iOS 13.5 pins; merged on 2026-12-07 with upstream 5144cc9 (library
-version 7, Telegram-Android 13.4.4's pin). Ours: branch `nanogram`; against upstream 5144cc9 one code commit is left, our Accelerate commit (3 files, +108/-3,
-checked 2026-12-07 with `git diff 5144cc9..nanogram --stat`, these two records files left out).
-The fork's `main` follows upstream's and carries none of our code. History: [CHANGELOG.md](CHANGELOG.md). Format:
-`docs/fork-records.md` in klaipher/nanogram. Consumer: Nanogram iOS (`third-party/tinyasr/tinyasr`, built by its
-`third-party/tinyasr/BUILD`); macOS and Android adopt it with their own upstream syncs. Manifest:
-`shared-libraries.json` in klaipher/nanogram-deps (`kind: fork`, branch `nanogram`).
-
-### Library version 7 on upstream's 5144cc9
-- What: the branch merges upstream 5144cc9 (library version 7: TZF7 models, Silero VAD v5/v6, `low_cpu` in
-  `tinyasr_session_new`, ARMv7 kernels; details in CHANGELOG.md) into the version 6 base 58acbfd. 58acbfd stays reachable.
-- Why: owner decision 2026-12-07, tinyasr moves to library version 7 on iOS, Mac and Android together (one source,
-  ALWAYS TAKE UPSTREAM). This REVERSES the 2026-12-02/03 decision to keep version 6 and take upstream fixes one by one.
-- Where: the merge commit on `nanogram` (2026-12-07). No conflicts.
-- Upstream: no (a choice of base, not a change).
-- Sync: merge the new upstream commit INTO `nanogram`, never rebase: the branch only fast-forwards, so pinned commits
-  stay reachable (`check_shared.py` in klaipher/nanogram-deps checks the app's pin is on `origin/nanogram`).
-  `tools/dev/upstream-sync` in klaipher/nanogram reports whether upstream's pin is in `nanogram`. The Accelerate
-  commit applies on version 7 unchanged.
+Upstream: https://github.com/dkaraush/tinyasr. Base: 5144cc9 (library version 7, the commit Telegram-Android 13.4.4
+pins; merged 2026-12-07 into the version 6 branch, owner decision 2026-12-07: tinyasr moves to version 7 on iOS, Mac and
+Android together; 58acbfd, Telegram-iOS 13.5's pin, stays reachable). Ours: branch `nanogram`; against upstream 5144cc9
+one code commit is left, our Accelerate commit (3 files, +108/-3, checked 2026-12-07 with
+`git diff 5144cc9..nanogram --stat`, these two records files left out). The fork's `main` follows upstream's and
+carries none of our code. History: [CHANGELOG.md](CHANGELOG.md). Format: `docs/fork-records.md` in klaipher/nanogram.
+Consumer: Nanogram iOS (`third-party/tinyasr/tinyasr`, built by its `third-party/tinyasr/BUILD`); macOS and Android
+adopt it with their own upstream syncs. Manifest: `shared-libraries.json` in klaipher/nanogram-deps (`kind: fork`,
+branch `nanogram`).
 
 ### Accelerate for the f32 products (cargo feature `accelerate`)
 - What: with the feature on an Apple target, the `Packed` f32 products (attention's Q K^T and weights x V, the f32
@@ -34,7 +23,10 @@ The fork's `main` follows upstream's and carries none of our code. History: [CHA
 - Where: 901eb45 (2026-12-02): `Cargo.toml` (`[features] accelerate = []`), `src/kernels.rs`,
   `src/kernels/accelerate.rs`.
 - Upstream: yes (could be sent as is; off by default).
-- Sync: results agree with the NEON kernel to float rounding; on the M4 they came out bit-identical
+- Sync: merge new upstream commits INTO `nanogram`, never rebase: the branch only fast-forwards, so pinned commits
+  stay reachable (`check_shared.py` in klaipher/nanogram-deps checks the app's pin is on `origin/nanogram`;
+  `tools/dev/upstream-sync` in klaipher/nanogram reports whether upstream's pin is in `nanogram`). The Accelerate
+  commit applies on version 7 unchanged. Results agree with the NEON kernel to float rounding; on the M4 they came out bit-identical
   (`quantf_matches_f32` still compares exactly), which is not guaranteed elsewhere. Tests: `cargo test --release --lib`
   with and without `--features accelerate` (`kernels::tests::gemm_matches_the_reference`, gemm and gemm_into against an
   f64 product); 14 passed at 901eb45 with rustc 1.99.1. In klaipher/nanogram, `third-party/tinyasr/BUILD` lists the
@@ -42,7 +34,3 @@ The fork's `main` follows upstream's and carries none of our code. History: [CHA
   (`ChatInputDictationEngineTests`) runs the real models on it: with the feature, a threaded stream's end-of-utterance
   probability differs from one thread's in the third decimal (`TinyLibrariesTests.testAStreamOnThreadsWritesAsOnOne`
   compares it to 0.01).
-
-### Upstream fix: stream words after a freeze (upstream 5144cc9)
-- Taken on 2026-12-03 as a cherry-pick (ce7e2e1) onto version 6, now part of upstream's own history through the
-  2026-12-07 merge; no difference to upstream is left here (`git diff 5144cc9..nanogram -- src/session.rs` is empty).
