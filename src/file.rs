@@ -32,6 +32,8 @@ pub struct Transcription<'m> {
     ctx: usize,   // frames of left context for it
     ended: bool,
     last_end: f64, // end of the last word given out (s)
+    #[cfg(feature = "std")]
+    host: Option<crate::host::Host>, // the host's encoder for this file's full-context passes
 }
 
 impl<'m> Transcription<'m> {
@@ -54,7 +56,27 @@ impl<'m> Transcription<'m> {
             vf.push(on);
         }
         let langs = allowed(m, langs);
-        Transcription { m, audio: a, vf, lang: langs[0], langs, beam: beam.max(1), open0: 0, ctx: 0, ended: true, last_end: 0.0 }
+        Transcription {
+            m,
+            audio: a,
+            vf,
+            lang: langs[0],
+            langs,
+            beam: beam.max(1),
+            open0: 0,
+            ctx: 0,
+            ended: true,
+            last_end: 0.0,
+            #[cfg(feature = "std")]
+            host: None,
+        }
+    }
+
+    /// Every full-context encode of this file goes to `host` first (`tinyasr_file_set_encoder`); None: tinyasr's own.
+    #[cfg(feature = "std")]
+    #[cfg_attr(not(feature = "c-api"), allow(dead_code))]
+    pub(crate) fn set_host(&mut self, host: Option<crate::host::Host>) {
+        self.host = host;
     }
 
     /// The language's code (with several: of the last piece).
@@ -89,6 +111,12 @@ impl Iterator for Transcription<'_> {
 
     fn next(&mut self) -> Option<Vec<Word>> {
         let m = self.m;
+        #[cfg(feature = "std")]
+        {
+            let host = self.host;
+            crate::host::with(host, || m.with_threads(|| self.next_here()))
+        }
+        #[cfg(not(feature = "std"))]
         m.with_threads(|| self.next_here())
     }
 }

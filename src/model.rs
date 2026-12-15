@@ -1601,8 +1601,31 @@ impl Model {
         r
     }
 
-    /// Full-context encoder output (frames at 25 Hz x 512) for fbank features (t x 80).
+    /// Full-context encoder output (frames at 25 Hz x 512) for fbank features (t x 80): the host's encoder when a file
+    /// set one on this thread (`crate::host`) and it answers, else tinyasr's own.
     pub fn encode_full(&self, feats: &[f32], t: usize, lang: usize) -> (Vec<f32>, usize) {
+        #[cfg(feature = "std")]
+        if let Some(h) = crate::host::current() {
+            if let Some(r) = h.encode(feats, t, lang, self.encoder_dim()) {
+                return r;
+            }
+        }
+        self.encode_own(feats, t, lang)
+    }
+
+    /// The width of an encoder output frame (the widest stack's).
+    pub(crate) fn encoder_dim(&self) -> usize {
+        self.stacks.iter().map(|s| s.dim).max().unwrap_or(0)
+    }
+
+    /// The model's languages (each has its vector).
+    #[cfg_attr(not(feature = "c-api"), allow(dead_code))]
+    pub(crate) fn lang_count(&self) -> usize {
+        self.lang_vec.len()
+    }
+
+    /// tinyasr's own full-context encoder (`encode_full` without a host's).
+    pub(crate) fn encode_own(&self, feats: &[f32], t: usize, lang: usize) -> (Vec<f32>, usize) {
         // the front end's buffers (each t x 19 x 128) go as soon as they are used, before the encoder runs
         let (mut e, tc) = {
             // with ConvNeXt's 3 rows of zero context on each side

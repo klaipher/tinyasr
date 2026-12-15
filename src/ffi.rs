@@ -378,3 +378,38 @@ pub unsafe extern "C" fn tinyasr_file_free(f: *mut CFile) {
         drop(unsafe { Box::from_raw(f) });
     }
 }
+
+/// Every full-context encode of this file goes to `enc` first (null: tinyasr's own), on whichever thread runs it, until
+/// the file is freed. A live session never calls it.
+#[cfg(feature = "std")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_file_set_encoder(f: *mut CFile, enc: Option<crate::host::HostFn>, user: *mut core::ffi::c_void) {
+    // SAFETY: f is null or came from tinyasr_file_new.
+    let Some(f) = (unsafe { f.as_mut() }) else {
+        return;
+    };
+    f.f.set_host(enc.map(|e| crate::host::Host::new(e, user)));
+}
+
+/// tinyasr's own full-context encoder on `frames` x 80 fbank features for the pack's language `lang`: te x D floats into
+/// `out` (`cap` floats), returning te; 0 when it can't (null, too few frames, an unknown language, too little room).
+#[cfg(feature = "std")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_encode_own(m: *const Models, feats: *const f32, frames: usize, lang: u32, out: *mut f32, cap: usize) -> usize {
+    // SAFETY: m is null or came from tinyasr_load; feats is null or points to frames x 80 floats; out is null or
+    // points to cap floats.
+    let Some(m) = (unsafe { m.as_ref() }) else {
+        return 0;
+    };
+    if feats.is_null() || out.is_null() || crate::host::max_frames(frames).is_none() || lang as usize >= m.asr.lang_count() {
+        return 0;
+    }
+    let x = unsafe { core::slice::from_raw_parts(feats, frames * 80) };
+    let (enc, te) = m.with_threads(|| crate::host::with(None, || m.asr.encode_own(x, frames, lang as usize)));
+    let n = te * m.asr.encoder_dim();
+    if te == 0 || n > cap || n > enc.len() {
+        return 0;
+    }
+    unsafe { core::slice::from_raw_parts_mut(out, n) }.copy_from_slice(&enc[..n]);
+    te
+}

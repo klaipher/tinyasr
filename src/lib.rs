@@ -35,6 +35,8 @@ extern crate alloc;
 
 mod compat;
 mod fbank;
+#[cfg(feature = "std")]
+mod host;
 mod kernels;
 mod model;
 #[cfg(feature = "c-api")]

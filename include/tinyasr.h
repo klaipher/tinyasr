@@ -132,6 +132,17 @@ const char *tinyasr_file_next(tinyasr_file *f);
 float tinyasr_file_progress(const tinyasr_file *f); /* 0..1; -1 for NULL */
 void tinyasr_file_free(tinyasr_file *f);
 
+/* A host's encoder for a file's full-context passes. Given fbank features (frames x 80) for the pack's language lang,
+ * it writes te x D floats (D: the encoder's output width, 512 for every pack so far) into out (cap floats) and returns
+ * te, or returns 0 to let tinyasr encode them itself. It may be called on any thread, one call at a time per file. */
+typedef size_t (*tinyasr_host_encoder)(void *user, const float *feats, size_t frames, uint32_t lang, float *out, size_t cap);
+/* Every full-context encode of this file goes to enc (on whichever thread runs it) until the file is freed. Set it
+ * before the first tinyasr_file_next. NULL: tinyasr's own. A live session never uses it. */
+void tinyasr_file_set_encoder(tinyasr_file *f, tinyasr_host_encoder enc, void *user);
+/* tinyasr's own full-context encoder on the given features, for checking a host's: te x D floats into out (cap floats),
+ * returning te; 0 on NULL, fewer than 16 frames, a language the pack lacks or too little room. */
+size_t tinyasr_encode_own(const tinyasr_models *m, const float *feats, size_t frames, uint32_t lang, float *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif
