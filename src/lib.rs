@@ -57,7 +57,7 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-pub use file::Transcription;
+pub use file::{Speech, Transcription};
 pub use session::Session;
 pub use vad::{Vad, VadState};
 
@@ -201,6 +201,42 @@ impl Models {
     /// without the head or for a turn too short to decode.
     fn eou(&self, turn: &[f32], lang: usize) -> Option<f32> {
         self.asr.full_head(turn, lang).1
+    }
+}
+
+/// Silero VAD on its own (silero_vad.onnx, no recognizer): a recording's [`Speech`] before its pack and language are
+/// known, e.g. beside a language ID, for [`Transcription::with_speech`]. The same flags as the pack's own VAD.
+pub struct SpeechVad {
+    vad: Vad,
+    #[cfg(feature = "std")]
+    exec: Option<alloc::sync::Arc<par::Exec>>,
+}
+
+impl SpeechVad {
+    pub fn load(vad: &[u8]) -> Result<SpeechVad, &'static str> {
+        Ok(SpeechVad {
+            vad: Vad::from_onnx(vad)?,
+            #[cfg(feature = "std")]
+            exec: None,
+        })
+    }
+
+    /// As [`Models::set_parallel_for`].
+    #[cfg(feature = "std")]
+    pub fn set_parallel_for(&mut self, threads: usize, f: impl Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync + 'static) {
+        self.exec = (threads > 1).then(|| alloc::sync::Arc::new(par::Exec::Host(alloc::boxed::Box::new(f), threads)));
+    }
+
+    /// `audio`'s (16 kHz) speech flags.
+    pub fn speech(&self, audio: &[f32]) -> Speech {
+        Speech::of(audio, file::DEFAULT_VAD_ON, file::DEFAULT_VAD_OFF, |a| {
+            #[cfg(feature = "std")]
+            let r = par::enter(self.exec.as_ref(), || self.vad.probs(a));
+            #[cfg(not(feature = "std"))]
+            let r = self.vad.probs(a);
+            pool::clear();
+            r
+        })
     }
 }
 

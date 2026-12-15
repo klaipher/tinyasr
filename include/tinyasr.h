@@ -16,6 +16,7 @@ extern "C" {
 typedef struct tinyasr_models tinyasr_models;
 typedef struct tinyasr_session tinyasr_session;
 typedef struct tinyasr_file tinyasr_file;
+typedef struct tinyasr_speech tinyasr_speech;
 
 /* Version of the library (its API and the model files it reads): 7. Reads Silero VAD v5 or v6 and TZF7 model files
  * (which may set per-model VAD thresholds "vad_on" / "vad_off"), TZF6 files (whose languages carry their writing rules:
@@ -127,6 +128,16 @@ void tinyasr_session_free(tinyasr_session *s);
 /* A recorded file (copied; langs and beam as for sessions): only the full-context pass, piece by piece. next returns the next piece's final
  * words as a JSON array of {"text","start","end"} (seconds), or NULL at the end. NULL if m is NULL. */
 tinyasr_file *tinyasr_file_new(const tinyasr_models *m, const float *pcm, size_t n, const char *langs, uint32_t beam);
+
+/* A recording's speech flags (n samples, 16 kHz, copied), made before its pack and language are known (a message: beside
+ * its language ID): Silero VAD from vad (silero_vad.onnx's bytes; read here, not kept), its steps through parallel_for
+ * as tinyasr_set_parallel_for's (NULL: one thread). The same flags as a pack's own VAD. NULL if the VAD doesn't load. */
+tinyasr_speech *tinyasr_speech_new(const uint8_t *vad, size_t vad_len, const float *pcm, size_t n,
+                                   tinyasr_parallel_for parallel_for, void *user, uint32_t threads);
+void tinyasr_speech_free(tinyasr_speech *s); /* flags no file took */
+/* As tinyasr_file_new, from the recording's speech flags (the VAD doesn't run again). Takes s (never free it after).
+ * NULL if m or s is NULL. */
+tinyasr_file *tinyasr_file_new_speech(const tinyasr_models *m, tinyasr_speech *s, const char *langs, uint32_t beam);
 const char *tinyasr_file_lang(const tinyasr_file *f);
 const char *tinyasr_file_next(tinyasr_file *f);
 float tinyasr_file_progress(const tinyasr_file *f); /* 0..1; -1 for NULL */

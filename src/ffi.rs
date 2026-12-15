@@ -337,6 +337,64 @@ pub unsafe extern "C" fn tinyasr_file_new(m: *const Models, pcm: *const f32, n: 
     Box::into_raw(Box::new(CFile { m, f, out: Vec::new() }))
 }
 
+/// A recording's speech flags, made before its pack and language are known (`tinyasr_speech_new`).
+pub struct CSpeech(crate::Speech);
+
+/// A recording's speech flags (n samples, 16 kHz, copied) from silero_vad.onnx (`vad`, its bytes; read here, not
+/// kept), its steps through `f` as `tinyasr_set_parallel_for`'s (NULL: one thread). NULL if the VAD doesn't load.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_speech_new(vad: *const u8, vad_len: usize, pcm: *const f32, n: usize, f: Option<ParallelFor>, user: *mut core::ffi::c_void, threads: u32) -> *mut CSpeech {
+    // SAFETY: the caller passes a valid (pointer, length) pair for the VAD, and pcm null or pointing to n floats.
+    let Some(bytes) = (unsafe { bytes(vad, vad_len) }) else {
+        return core::ptr::null_mut();
+    };
+    let Ok(mut v) = crate::SpeechVad::load(bytes) else {
+        return core::ptr::null_mut();
+    };
+    #[cfg(feature = "std")]
+    if let Some(f) = f {
+        let user = User(user);
+        v.set_parallel_for(threads as usize, move |n, task: &(dyn Fn(usize) + Sync)| {
+            unsafe extern "C" fn tramp(ctx: *mut core::ffi::c_void, i: usize) {
+                // SAFETY: ctx is the `&task` below, alive until the host's parallel-for returns.
+                let task = unsafe { &*(ctx as *const &(dyn Fn(usize) + Sync)) };
+                task(i);
+            }
+            let ctx = &task as *const &(dyn Fn(usize) + Sync) as *mut core::ffi::c_void;
+            // SAFETY: the host's function, with its pointer; it returns only when every task has run.
+            unsafe { f(user.get(), n, tramp, ctx) };
+        });
+    }
+    #[cfg(not(feature = "std"))]
+    let _ = (&mut v, f, user, threads);
+    let x = unsafe { samples(pcm, n) };
+    Box::into_raw(Box::new(CSpeech(v.speech(x))))
+}
+
+/// Frees speech flags no file took.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_speech_free(s: *mut CSpeech) {
+    if !s.is_null() {
+        // SAFETY: s came from tinyasr_speech_new.
+        drop(unsafe { Box::from_raw(s) });
+    }
+}
+
+/// As `tinyasr_file_new`, from a recording's speech flags (`tinyasr_speech_new` on the same samples): the VAD doesn't
+/// run again. Takes `s` (freed here; never free it after). NULL if m or s is NULL.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_file_new_speech(m: *const Models, s: *mut CSpeech, lang_list: *const c_char, beam: u32) -> *mut CFile {
+    // SAFETY: s is null or came from tinyasr_speech_new, and is the caller's to give.
+    let speech = (!s.is_null()).then(|| unsafe { Box::from_raw(s) });
+    // SAFETY: m is null or came from tinyasr_load and outlives the file; lang is null or a C string.
+    let (Some(m), Some(speech)): (Option<&'static Models>, _) = (unsafe { m.as_ref() }, speech) else {
+        return core::ptr::null_mut();
+    };
+    let beam = if beam > 0 { beam as usize } else { crate::DEFAULT_BEAM };
+    let f = Transcription::with_speech(m, speech.0, &unsafe { langs(lang_list) }, beam);
+    Box::into_raw(Box::new(CFile { m, f, out: Vec::new() }))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_file_lang(f: *const CFile) -> *const c_char {
     // SAFETY: f is null or came from tinyasr_file_new.
