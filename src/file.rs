@@ -81,6 +81,8 @@ impl<'m> Transcription<'m> {
     /// `audio`: 16 kHz. `langs`: as for [`crate::Session::new`] (with several, the recognizer picks for each piece).
     /// `beam`: beam width of the decoding ([`crate::DEFAULT_BEAM`]; 1: greedy, fastest).
     pub fn new(m: &'m Models, audio: &[f32], langs: &[&str], beam: usize) -> Transcription<'m> {
+        let vad = crate::prof::start();
+        crate::prof::event(|| format!("vad ({:.1} s of audio)", audio.len() as f64 / SR as f64));
         let mut a = audio.to_vec();
         a.resize(a.len().div_ceil(FR as usize) * FR as usize, 0.0);
         // speech flags per 40 ms frame, from p > vad_on until p <= vad_off (as live): every chunk's probability at
@@ -99,6 +101,9 @@ impl<'m> Transcription<'m> {
             }
             vf.push(on);
         }
+        crate::prof::stop(crate::prof::VAD, vad);
+        crate::prof::aux(crate::prof::VAD, a.len() / 16);
+        crate::prof::event(|| "vad done".into());
         let langs = allowed(m, langs);
         let legacy = legacy();
         Transcription {
@@ -162,13 +167,15 @@ impl Iterator for Transcription<'_> {
 
     fn next(&mut self) -> Option<Vec<Word>> {
         let m = self.m;
-        #[cfg(feature = "std")]
-        {
-            let host = self.host;
-            crate::host::with(host, || m.with_threads(|| self.next_here()))
-        }
-        #[cfg(not(feature = "std"))]
-        m.with_threads(|| self.next_here())
+        crate::prof::time(crate::prof::NEXT, || {
+            #[cfg(feature = "std")]
+            {
+                let host = self.host;
+                crate::host::with(host, || m.with_threads(|| self.next_here()))
+            }
+            #[cfg(not(feature = "std"))]
+            m.with_threads(|| self.next_here())
+        })
     }
 }
 
@@ -218,6 +225,13 @@ impl Transcription<'_> {
 
     /// From `open0` (with `ctx` frames of left context) to the end of the next sentence; None at the end of the audio.
     fn scan_piece(&self) -> Option<Piece> {
+        let st = crate::prof::start();
+        let r = self.scan_piece_();
+        crate::prof::stop(crate::prof::SCAN, st);
+        r
+    }
+
+    fn scan_piece_(&self) -> Option<Piece> {
         let n = self.vf.len();
         // one language: when the end-of-turn head ends the sentence, the piece is decoded from the encoder output the
         // head has just read: one encoder pass, not two. That audio ends 0.24 s into the pause, with no silence added
@@ -226,6 +240,7 @@ impl Transcription<'_> {
         // silence added, no last words lost)
         let share = self.langs.len() == 1 && self.m.asr.has_head();
         let first = (self.open0..n).find(|&i| self.vf[i])?;
+        crate::prof::event(|| format!("scan from {:.2} s", self.open0 as f64 * 0.04));
         // the piece: up to 3 s of silence, at most the cap of audio from its first speech
         let cap_end = first + self.cap;
         let (mut b, mut quiet, mut eou) = (first, 0, false);
@@ -237,12 +252,16 @@ impl Transcription<'_> {
             // 0.24 s into a pause: has the speaker finished? (the turn so far, <= 30 s; ended at 0.48 s of silence;
             // after a cut at the cap only past it: a pause in the overlap was asked already, for the longer turn)
             if quiet == 6 && b > self.check_from && self.m.asr.has_head() && self.vf[b..(b + 6).min(n)].iter().all(|v| !v) {
-                let p = if share && self.ctx == 0 {
+                let shared = share && self.ctx == 0;
+                let p = if shared {
                     // the turn as a decoding hears it (long silences cut), up to this point of the pause
                     let (mut x, map) = compress(&self.audio[self.open0 * FR as usize..b * FR as usize], &self.vf[self.open0..b], self.open0 as i64);
                     x.truncate(map.len() * FR as usize);
+                    let es = crate::prof::start();
                     let e = self.m.asr.encode_audio(&x, self.lang);
                     let p = e.as_ref().and_then(|(enc, te)| self.m.asr.head_on(enc, *te, self.lang).1);
+                    crate::prof::stop(crate::prof::EOU_SHARED, es);
+                    crate::prof::aux(crate::prof::EOU_SHARED, x.len() / 16);
                     if p.is_some_and(|p| p > 0.5) {
                         pre = e.map(|e| (map, e));
                         heard = Some((b as i64 * FR) as f64 / SR as f64);
@@ -250,8 +269,10 @@ impl Transcription<'_> {
                     p
                 } else {
                     let from = self.open0.max(b.saturating_sub(750));
-                    self.m.eou(&self.audio[from * FR as usize..b * FR as usize], self.lang)
+                    crate::prof::aux(crate::prof::EOU_FRESH, (b - from) * 40);
+                    crate::prof::time(crate::prof::EOU_FRESH, || self.m.eou(&self.audio[from * FR as usize..b * FR as usize], self.lang))
                 };
+                crate::prof::event(|| format!("eou at {:.2} s: p {:?} ({})", b as f64 * 0.04, p, if shared { "shared" } else { "fresh" }));
                 if p.is_some_and(|p| p > 0.5) {
                     b = (b + 6).min(n);
                     eou = true;
@@ -262,6 +283,7 @@ impl Transcription<'_> {
         let end = eou || quiet >= LONG; // the sentence is over: a dot if the model wrote none
         let full = !end && b >= cap_end && b < n; // cut short: more speech may follow
         let last = !end && b >= n; // the audio ends inside the sentence
+        crate::prof::event(|| format!("scan done: {:.2}-{:.2} s{}", self.open0 as f64 * 0.04, b as f64 * 0.04, if end { " end" } else if full { " FULL" } else if last { " LAST" } else { "" }));
         Some(Piece { a: self.open0.saturating_sub(self.ctx), b, open0: self.open0, quiet, end, full, last, heard, pre, closing: None })
     }
 
@@ -270,14 +292,21 @@ impl Transcription<'_> {
     #[allow(clippy::too_many_arguments)]
     fn decode(m: &Models, audio: &[f32], vf: &[bool], langs: &[usize], lang: usize, beam: usize, bonus: f32, a: usize,
               b: usize, pre: Option<(Vec<i64>, (Vec<f32>, usize))>) -> Decoded {
-        match pre {
-            Some((map, (enc, te))) => (m.asr.search(&enc, te, lang, beam, false, bonus), Some(lang), map),
+        crate::prof::event(|| format!("decode {:.2}-{:.2} s{}", a as f64 * 0.04, b as f64 * 0.04, if pre.is_some() { " (search only)" } else { "" }));
+        let d = match pre {
+            Some((map, (enc, te))) => {
+                crate::prof::aux(crate::prof::SEARCH_SHARED, te);
+                (crate::prof::time(crate::prof::SEARCH_SHARED, || m.asr.search(&enc, te, lang, beam, false, bonus)), Some(lang), map)
+            }
             None => {
                 let (x, map) = compress(&audio[a * FR as usize..b * FR as usize], &vf[a..b], a as i64);
-                let (tk, picked) = m.full(&x, langs, beam, false, bonus);
+                crate::prof::aux(crate::prof::FULL, x.len() / 16);
+                let (tk, picked) = crate::prof::time(crate::prof::FULL, || m.full(&x, langs, beam, false, bonus));
                 (tk, picked, map)
             }
-        }
+        };
+        crate::prof::event(|| format!("decode {:.2}-{:.2} s done ({} tokens)", a as f64 * 0.04, b as f64 * 0.04, d.0.len()));
+        d
     }
 
     /// A piece decoded here, alone.
@@ -292,7 +321,11 @@ impl Transcription<'_> {
         let from = open0.max(b.saturating_sub(750));
         let mut turn = audio[from * FR as usize..b * FR as usize].to_vec();
         turn.resize(turn.len() + (PAD as usize - quiet.min(PAD as usize)) * FR as usize, 0.0);
-        m.eou(&turn, lang)
+        crate::prof::event(|| "closing check".into());
+        crate::prof::aux(crate::prof::CLOSING, turn.len() / 16);
+        let p = crate::prof::time(crate::prof::CLOSING, || m.eou(&turn, lang));
+        crate::prof::event(|| format!("closing check done (p {p:?})"));
+        p
     }
 
     /// The audio's last piece, decoded with its closing end-of-turn check beside it (`closing` set; one language).
@@ -301,13 +334,17 @@ impl Transcription<'_> {
         let pre = pc.pre.take();
         let (m, audio, vf, langs, lang, beam, bonus, host) = (self.m, &self.audio, &self.vf, &self.langs, self.lang, self.beam, self.bonus, self.host);
         let (a, b, open0, quiet) = (pc.a, pc.b, pc.open0, pc.quiet);
+        crate::prof::event(|| format!("last piece {:.2}-{:.2} s decoded here, its closing check on a thread", a as f64 * 0.04, b as f64 * 0.04));
         let (d, p) = std::thread::scope(|s| {
             let h = s.spawn(move || {
                 match_priority();
                 crate::host::with(host, || Self::closing_p(m, audio, lang, open0, b, quiet))
             });
             let d = Self::decode(m, audio, vf, langs, lang, beam, bonus, a, b, pre);
-            (d, h.join().unwrap())
+            let w = crate::prof::start();
+            let p = h.join().unwrap();
+            crate::prof::stop(crate::prof::WAIT_CLOSING, w);
+            (d, p)
         });
         pc.closing = Some(p);
         d
@@ -337,6 +374,7 @@ impl Transcription<'_> {
         let (m, langs, lang, beam, bonus, a, b, host) = (self.m, &self.langs, self.lang, self.beam, self.bonus, pc.a, pc.b, self.host);
         let (audio, vf) = (&self.audio, &self.vf);
         let this = &*self;
+        crate::prof::event(|| format!("piece {:.2}-{:.2} s to the decode thread, the next scanned here", a as f64 * 0.04, b as f64 * 0.04));
         let (d, next) = std::thread::scope(|s| {
             let h = s.spawn(move || {
                 match_priority();
@@ -354,7 +392,11 @@ impl Transcription<'_> {
                     (nx, None)
                 }
             });
-            (h.join().unwrap(), next)
+            let w = crate::prof::start();
+            let d = h.join().unwrap();
+            crate::prof::stop(crate::prof::WAIT_DECODE, w);
+            crate::prof::event(|| "decode thread joined".into());
+            (d, next)
         });
         self.pending = next;
         d
@@ -381,6 +423,9 @@ impl Transcription<'_> {
             // cut at the cap: the next piece starts o before the cut, whatever the words; this piece's words before
             // the seam are kept, the next one's from it
             let s = seam(&ws, pc.b, o, &self.m.asr.langs[self.lang]);
+            let from = pc.b.saturating_sub(o).max(pc.open0 + 1);
+            crate::prof::count(crate::prof::CUTS, pc.b.saturating_sub(from) * 40);
+            crate::prof::event(|| format!("cut at the cap at {:.2} s: seam {:.2} s, the next piece from {:.2} s", pc.b as f64 * 0.04, s as f64 * 0.04, from as f64 * 0.04));
             let st = (s as i64 * FR) as f64 / SR as f64;
             self.floor = s;
             self.check_from = pc.b;
@@ -433,7 +478,10 @@ impl Transcription<'_> {
             } else {
                 self.decode_here(&mut pc)
             };
+            let fs = crate::prof::start();
             let (mut ws, next, ctx) = self.finish(&pc, tk, picked, map);
+            crate::prof::stop(crate::prof::FINISH, fs);
+            crate::prof::aux(crate::prof::FINISH, ws.len());
             self.open0 = next;
             self.ctx = ctx;
             if ws.is_empty() {
@@ -443,7 +491,11 @@ impl Transcription<'_> {
             if self.ended {
                 ws[0].w = cap(&ws[0].w);
             }
+            let wo = crate::prof::start();
             let out = self.out(&balance_quotes(ws));
+            crate::prof::stop(crate::prof::WORDS_OUT, wo);
+            crate::prof::aux(crate::prof::WORDS_OUT, out.len());
+            crate::prof::event(|| format!("words out ({})", out.len()));
             self.ended = ended;
             return Some(out);
         }

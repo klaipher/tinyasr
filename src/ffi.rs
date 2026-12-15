@@ -413,3 +413,25 @@ pub unsafe extern "C" fn tinyasr_encode_own(m: *const Models, feats: *const f32,
     unsafe { core::slice::from_raw_parts_mut(out, n) }.copy_from_slice(&enc[..n]);
     te
 }
+
+/// Zeroes the stage timers and empties the timeline (`prof.rs`; nothing is measured without `TINYASR_PROFILE`).
+#[unsafe(no_mangle)]
+pub extern "C" fn tinyasr_prof_reset() {
+    crate::prof::reset();
+}
+
+/// The stage timers' report since the last reset (and the timeline, with `TINYASR_TIMELINE`) into `buf`, UTF-8,
+/// NUL-terminated, cut to `len` - 1 bytes; nothing for a null `buf` or `len` 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn tinyasr_prof_report(buf: *mut c_char, len: usize) {
+    if buf.is_null() || len == 0 {
+        return;
+    }
+    let s = crate::prof::report();
+    let n = s.len().min(len - 1);
+    // SAFETY: buf points to len bytes (tinyasr.h); n < len.
+    unsafe {
+        core::ptr::copy_nonoverlapping(s.as_ptr() as *const c_char, buf, n);
+        *buf.add(n) = 0;
+    }
+}

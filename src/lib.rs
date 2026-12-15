@@ -48,6 +48,7 @@ mod no_std_runtime;
 mod onnx;
 mod par;
 mod pool;
+mod prof;
 mod session;
 mod text;
 mod vad;

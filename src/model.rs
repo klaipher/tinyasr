@@ -1616,7 +1616,12 @@ impl Model {
     pub fn encode_full(&self, feats: &[f32], t: usize, lang: usize) -> (Vec<f32>, usize) {
         #[cfg(feature = "std")]
         if let Some(h) = crate::host::current() {
-            if let Some(r) = h.encode(feats, t, lang, self.encoder_dim()) {
+            let pt = crate::prof::start();
+            let r = h.encode(feats, t, lang, self.encoder_dim());
+            let k = if r.is_some() { crate::prof::HOST } else { crate::prof::HOST_DECLINED };
+            crate::prof::stop(k, pt);
+            crate::prof::aux(k, t);
+            if let Some(r) = r {
                 return r;
             }
         }
@@ -1637,16 +1642,17 @@ impl Model {
     /// tinyasr's own full-context encoder (`encode_full` without a host's).
     pub(crate) fn encode_own(&self, feats: &[f32], t: usize, lang: usize) -> (Vec<f32>, usize) {
         // the front end's buffers (each t x 19 x 128) go as soon as they are used, before the encoder runs
-        let (mut e, tc) = {
+        let (mut e, tc) = crate::prof::time(crate::prof::EMBED, || {
             // with ConvNeXt's 3 rows of zero context on each side
             let (rows, tc) = self.embed.convs(feats, t, 3);
             let x = self.embed.convnext(&rows, tc + 6);
             drop(rows);
             (self.embed.finish(&x, tc), tc)
-        };
+        });
         let lv = &self.lang_vec[lang];
         e.chunks_exact_mut(lv.len()).for_each(|r| add(r, lv));
-        self.encode(e, tc, None, &[])
+        crate::prof::aux(crate::prof::STACKS, tc);
+        crate::prof::time(crate::prof::STACKS, || self.encode(e, tc, None, &[]))
     }
 
     fn decoder_out(&self, ctx: &[u32], h: &[f32], lang: usize) -> Vec<f32> {
@@ -1881,7 +1887,8 @@ impl Model {
     /// the log-probabilities themselves are unchanged), so a path that jumps over speech with blanks cannot undercut
     /// the one that writes it: a file's passes 0.2, a live session's 0 (the search as it was).
     fn beam_tdt(&self, dur: &Linear, enc: &[f32], t: usize, lang: usize, beam: usize, bonus: f32) -> Vec<Token> {
-        let ep = self.joiner.enc.apply(enc, t);
+        crate::prof::aux(crate::prof::TDT_ENC, t);
+        let ep = crate::prof::time(crate::prof::TDT_ENC, || self.joiner.enc.apply(enc, t));
         let mut ihc = IhCache::default();
         let (out, ids) = &self.joiner.out[lang];
         let lsm = |v: &[f32]| {
@@ -1928,7 +1935,8 @@ impl Model {
                     }
                     let pend: Vec<u32> = cur.iter().filter(|h| h.pending).map(|h| h.toks.last().unwrap().id).collect();
                     let mut decs: Vec<&mut Decoding> = cur.iter_mut().filter(|h| h.pending).map(|h| alloc::sync::Arc::make_mut(&mut h.dec)).collect();
-                    self.advance_batch(&mut decs, &pend, &mut ihc);
+                    crate::prof::aux(crate::prof::TDT_DEC, decs.len());
+                    crate::prof::time(crate::prof::TDT_DEC, || self.advance_batch(&mut decs, &pend, &mut ihc));
                     for h in cur.iter_mut().filter(|h| h.pending) {
                         h.pending = false;
                         memo.push((i, h.toks.iter().map(|t| t.id).collect(), h.dec.clone()));
@@ -1936,9 +1944,11 @@ impl Model {
                 }
                 let mut stay: Vec<TdtHyp> = Vec::new(); // zero-duration tokens: same frame, next round
                 let nh = cur.len();
-                let hrows = self.joint_rows(&ep, i, &cur.iter().map(|h| &*h.dec).collect::<Vec<_>>());
-                let lgall = out.apply(&hrows, nh);
-                let ldall = dur.apply(&hrows, nh);
+                let hrows = crate::prof::time(crate::prof::TDT_JOINT, || self.joint_rows(&ep, i, &cur.iter().map(|h| &*h.dec).collect::<Vec<_>>()));
+                crate::prof::aux(crate::prof::TDT_OUT, nh);
+                let lgall = crate::prof::time(crate::prof::TDT_OUT, || out.apply(&hrows, nh));
+                let ldall = crate::prof::time(crate::prof::TDT_DUR, || dur.apply(&hrows, nh));
+                let choice = crate::prof::start();
                 let (vn, dn) = (lgall.len() / nh, ldall.len() / nh);
                 for (hi, hy) in cur.iter().enumerate() {
                     let lt = lsm(&lgall[hi * vn..(hi + 1) * vn]);
@@ -1991,12 +2001,14 @@ impl Model {
                         }
                     }
                 }
+                crate::prof::stop(crate::prof::TDT_CHOICE, choice);
                 cur = stay;
             }
             for mut hy in cur {  // still on this frame after TDT_MAX_SYM zero-duration rounds: forced on by one frame
                 if hy.pending {
                     let id = hy.toks.last().map(|x| x.id).unwrap_or(0);
-                    self.advance(alloc::sync::Arc::make_mut(&mut hy.dec), id);
+                    crate::prof::aux(crate::prof::TDT_FORCED, 1);
+                    crate::prof::time(crate::prof::TDT_FORCED, || self.advance(alloc::sync::Arc::make_mut(&mut hy.dec), id));
                     hy.pending = false;
                 }
                 if i + 1 >= t { push(&mut done, hy) } else { push(&mut buckets[i + 1], hy) }
@@ -2072,7 +2084,8 @@ impl Model {
         if t < 16 {
             return None;
         }
-        let feats = Fbank::new().frames(audio, 0, t);
+        crate::prof::aux(crate::prof::FBANK, t);
+        let feats = crate::prof::time(crate::prof::FBANK, || Fbank::new().frames(audio, 0, t));
         Some(self.encode_full(&feats, t, lang))
     }
 
@@ -2092,7 +2105,8 @@ impl Model {
             let mut dec = Decoding::new(self, lang);
             self.greedy(enc, te, lang, &mut dec, 0)
         };
-        if serial_dec { crate::par::serial(search) } else { search() }
+        crate::prof::aux(crate::prof::SEARCH, te);
+        crate::prof::time(crate::prof::SEARCH, || if serial_dec { crate::par::serial(search) } else { search() })
     }
 
     /// Second pass + P(the speaker has finished) from the end-of-turn head (None if the file has no head): the last
@@ -2107,6 +2121,11 @@ impl Model {
     /// `full_head` on an encoder output (`te` frames): greedy tokens, P(the speaker has finished). The output can then
     /// be decoded with `search` too (`file.rs`).
     pub fn head_on(&self, enc: &[f32], te: usize, lang: usize) -> (Vec<Token>, Option<f32>) {
+        crate::prof::aux(crate::prof::HEAD_ON, te);
+        crate::prof::time(crate::prof::HEAD_ON, || self.head_on_(enc, te, lang))
+    }
+
+    fn head_on_(&self, enc: &[f32], te: usize, lang: usize) -> (Vec<Token>, Option<f32>) {
         if te == 0 {
             return (Vec::new(), None);
         }

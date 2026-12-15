@@ -143,6 +143,14 @@ void tinyasr_file_set_encoder(tinyasr_file *f, tinyasr_host_encoder enc, void *u
  * returning te; 0 on NULL, fewer than 16 frames, a language the pack lacks or too little room. */
 size_t tinyasr_encode_own(const tinyasr_models *m, const float *feats, size_t frames, uint32_t lang, float *out, size_t cap);
 
+/* Stage timers, for measuring where a pass's time goes (temporary). Off unless the process environment has
+ * TINYASR_PROFILE (any value) when tinyasr first runs (read once); with TINYASR_TIMELINE as well, also a timeline of a
+ * file's steps. reset zeroes them; report writes every stage since (total ms, calls, an extra count), then the
+ * timeline, into buf: UTF-8, NUL-terminated, cut to len - 1 bytes (nothing for NULL or 0). Process-wide; the stages
+ * nest and add up over threads. */
+void tinyasr_prof_reset(void);
+void tinyasr_prof_report(char *buf, size_t len);
+
 #ifdef __cplusplus
 }
 #endif
