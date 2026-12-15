@@ -2,19 +2,26 @@
 //!
 //! Silero VAD marks speech over the whole file first. Then each piece runs from the end of the last one to the end of the sentence: a pause where
 //! the end-of-turn head says the speaker has finished (asked at 0.24 s into each pause, as live), or 3 s of silence; at
-//! most 20 s. It is decoded with the live session's pause compression and left context (a piece the head ended: from
-//! the encoder output the head read, `next_here`); a piece cut at 20 s keeps
-//! its words up to the last . ? ! (else up to its longest pause) and the rest is decoded again with the next piece,
-//! as the live session does.
+//! most 25 s. It is decoded with the live session's pause compression (a piece the head ended: from the encoder output
+//! the head read, `next_here`). After a piece cut at 25 s the next one starts 6 s before the cut, whatever the words;
+//! the earlier piece's words before the seam (`seam`: its last sentence end in its last 5 s but one, else its largest
+//! pause in its last 2 s but one, else a second before the cut) are kept and the later one's from the seam on, and
+//! the next scan asks the end-of-turn head only at pauses past the cut. The beam search adds 0.2 per written token in
+//! its comparisons (a live session: 0).
 //!
-//! With one language (and threads: std, not wasm), a piece that ends a sentence is decoded on a second thread while
-//! the next piece is scanned, and the audio's last piece beside the one before it, its closing end-of-turn check beside
-//! its own decode: the same words as one piece at a time (`TINYASR_FILE_SERIAL=1`, for tests), sooner.
+//! `TINYASR_FILE_LEGACY=1` (tests): a file as before, as the live session cuts: at most 20 s, no bonus, and a piece
+//! cut at 20 s keeps its words up to the last . ? ! (else up to its longest pause), the rest decoded again with the
+//! next piece with left context.
+//!
+//! With one language (and threads: std, not wasm), a piece that ends a sentence or is cut at the cap (not legacy) is
+//! decoded on a second thread while the next piece is scanned, and the audio's last piece and one cut at the cap
+//! beside the one before it, the last one's closing end-of-turn check beside its own decode: the same words as one
+//! piece at a time (`TINYASR_FILE_SERIAL=1`, for tests), sooner.
 
 use alloc::format;
 use alloc::vec::Vec;
 
-use crate::model::Token;
+use crate::model::{LangInfo, Token};
 
 use crate::session::{CAP, FR, PAD, SR, close, compress, longest_pause, open_end};
 use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, show_quotes, spans, trim_trail, units, words};
@@ -24,6 +31,27 @@ use crate::{Models, Word, allowed};
 /// Frames of silence that end a sentence.
 const LONG: usize = 75;
 
+/// A file's pieces: at most 25 s of audio from their first speech (a live session's and legacy: `CAP`, 20 s).
+const FILE_CAP: i64 = 25 * SR;
+
+/// Frames of overlap after a piece cut at the cap: the next piece starts 6 s before the cut.
+const OVERLAP: usize = (6 * SR / FR) as usize;
+
+/// What the beam search adds per written token in a file's comparisons (`Model::search`).
+const BONUS: f32 = 0.2;
+
+/// `TINYASR_FILE_LEGACY=1` (tests): a file's pieces as before, 20 s, no overlap, no bonus.
+fn legacy() -> bool {
+    #[cfg(feature = "std")]
+    {
+        std::env::var_os("TINYASR_FILE_LEGACY").is_some()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
+}
+
 /// Recognition of a whole recording; an iterator over its pieces' final words, in order.
 pub struct Transcription<'m> {
     m: &'m Models,
@@ -32,8 +60,13 @@ pub struct Transcription<'m> {
     lang: usize,
     langs: Vec<usize>, // places among the model's languages; the recognizer picks among them for each piece
     beam: usize,
+    cap: usize,             // frames a piece may last from its first speech
+    overlap: Option<usize>, // frames the next piece starts before a cut at the cap (None: legacy)
+    bonus: f32,             // the search's per written token
     open0: usize, // frame where the next piece starts
     ctx: usize,   // frames of left context for it
+    floor: usize,      // the last seam: no later piece gives words before it
+    check_from: usize, // the scan asks the end-of-turn head only at pauses after this frame (the last cut at the cap)
     ended: bool,
     last_end: f64, // end of the last word given out (s)
     #[cfg(feature = "std")]
@@ -67,6 +100,7 @@ impl<'m> Transcription<'m> {
             vf.push(on);
         }
         let langs = allowed(m, langs);
+        let legacy = legacy();
         Transcription {
             m,
             audio: a,
@@ -74,8 +108,13 @@ impl<'m> Transcription<'m> {
             lang: langs[0],
             langs,
             beam: beam.max(1),
+            cap: ((if legacy { CAP } else { FILE_CAP }) / FR) as usize,
+            overlap: (!legacy).then_some(OVERLAP),
+            bonus: if legacy { 0.0 } else { BONUS },
             open0: 0,
             ctx: 0,
+            floor: 0,
+            check_from: 0,
             ended: true,
             last_end: 0.0,
             #[cfg(feature = "std")]
@@ -140,7 +179,7 @@ struct Piece {
     open0: usize, // where its own words start
     quiet: usize, // frames of silence at its end
     end: bool,    // a sentence end (the end-of-turn head, or 3 s of silence)
-    full: bool,   // cut at CAP: where the next piece starts depends on its words
+    full: bool,   // cut at the cap: the next piece starts the overlap before its end (legacy: after its kept words)
     last: bool,   // the audio ends inside it
     heard: Option<f64>,                         // where the audio the head read stops (s)
     pre: Option<(Vec<i64>, (Vec<f32>, usize))>, // the frame map and encoder output the head read
@@ -187,16 +226,17 @@ impl Transcription<'_> {
         // silence added, no last words lost)
         let share = self.langs.len() == 1 && self.m.asr.has_head();
         let first = (self.open0..n).find(|&i| self.vf[i])?;
-        // the piece: up to 3 s of silence, at most CAP of audio from its first speech
-        let cap_end = first + (CAP / FR) as usize;
+        // the piece: up to 3 s of silence, at most the cap of audio from its first speech
+        let cap_end = first + self.cap;
         let (mut b, mut quiet, mut eou) = (first, 0, false);
         let mut pre = None; // the frame map and encoder output the head read
         let mut heard = None; // and where its audio stops (s)
         while b < n && b < cap_end && quiet < LONG {
             quiet = if self.vf[b] { 0 } else { quiet + 1 };
             b += 1;
-            // 0.24 s into a pause: has the speaker finished? (the turn so far, <= 30 s; ended at 0.48 s of silence)
-            if quiet == 6 && self.m.asr.has_head() && self.vf[b..(b + 6).min(n)].iter().all(|v| !v) {
+            // 0.24 s into a pause: has the speaker finished? (the turn so far, <= 30 s; ended at 0.48 s of silence;
+            // after a cut at the cap only past it: a pause in the overlap was asked already, for the longer turn)
+            if quiet == 6 && b > self.check_from && self.m.asr.has_head() && self.vf[b..(b + 6).min(n)].iter().all(|v| !v) {
                 let p = if share && self.ctx == 0 {
                     // the turn as a decoding hears it (long silences cut), up to this point of the pause
                     let (mut x, map) = compress(&self.audio[self.open0 * FR as usize..b * FR as usize], &self.vf[self.open0..b], self.open0 as i64);
@@ -228,13 +268,13 @@ impl Transcription<'_> {
     /// A piece's tokens, the language picked and the frame map. Reads only the models and the audio, so it may run on
     /// another thread.
     #[allow(clippy::too_many_arguments)]
-    fn decode(m: &Models, audio: &[f32], vf: &[bool], langs: &[usize], lang: usize, beam: usize, a: usize, b: usize,
-              pre: Option<(Vec<i64>, (Vec<f32>, usize))>) -> Decoded {
+    fn decode(m: &Models, audio: &[f32], vf: &[bool], langs: &[usize], lang: usize, beam: usize, bonus: f32, a: usize,
+              b: usize, pre: Option<(Vec<i64>, (Vec<f32>, usize))>) -> Decoded {
         match pre {
-            Some((map, (enc, te))) => (m.asr.search(&enc, te, lang, beam, false), Some(lang), map),
+            Some((map, (enc, te))) => (m.asr.search(&enc, te, lang, beam, false, bonus), Some(lang), map),
             None => {
                 let (x, map) = compress(&audio[a * FR as usize..b * FR as usize], &vf[a..b], a as i64);
-                let (tk, picked) = m.full(&x, langs, beam, false);
+                let (tk, picked) = m.full(&x, langs, beam, false, bonus);
                 (tk, picked, map)
             }
         }
@@ -243,7 +283,7 @@ impl Transcription<'_> {
     /// A piece decoded here, alone.
     fn decode_here(&self, pc: &mut Piece) -> Decoded {
         let pre = pc.pre.take();
-        Self::decode(self.m, &self.audio, &self.vf, &self.langs, self.lang, self.beam, pc.a, pc.b, pre)
+        Self::decode(self.m, &self.audio, &self.vf, &self.langs, self.lang, self.beam, self.bonus, pc.a, pc.b, pre)
     }
 
     /// The closing end-of-turn P of a piece the audio ends inside (as live: the turn with at least 0.24 s of silence
@@ -259,14 +299,14 @@ impl Transcription<'_> {
     #[cfg(all(feature = "std", not(target_family = "wasm")))]
     fn decode_last(&self, pc: &mut Piece) -> Decoded {
         let pre = pc.pre.take();
-        let (m, audio, vf, langs, lang, beam, host) = (self.m, &self.audio, &self.vf, &self.langs, self.lang, self.beam, self.host);
+        let (m, audio, vf, langs, lang, beam, bonus, host) = (self.m, &self.audio, &self.vf, &self.langs, self.lang, self.beam, self.bonus, self.host);
         let (a, b, open0, quiet) = (pc.a, pc.b, pc.open0, pc.quiet);
         let (d, p) = std::thread::scope(|s| {
             let h = s.spawn(move || {
                 match_priority();
                 crate::host::with(host, || Self::closing_p(m, audio, lang, open0, b, quiet))
             });
-            let d = Self::decode(m, audio, vf, langs, lang, beam, a, b, pre);
+            let d = Self::decode(m, audio, vf, langs, lang, beam, bonus, a, b, pre);
             (d, h.join().unwrap())
         });
         pc.closing = Some(p);
@@ -278,25 +318,37 @@ impl Transcription<'_> {
         self.decode_here(pc)
     }
 
-    /// A piece that ends a sentence (where the next one starts does not depend on its words), decoded on a second
-    /// thread while the next piece is scanned here; that one, if the audio ends inside it, is decoded here too.
+    /// A piece that ends a sentence or is cut at the cap (not legacy: where the next one starts does not depend on its
+    /// words), decoded on a second thread while the next piece is scanned here; that one, if the audio ends inside it
+    /// or it is cut at the cap, is decoded here too.
     #[cfg(all(feature = "std", not(target_family = "wasm")))]
     fn decode_beside_next(&mut self, pc: &mut Piece) -> Decoded {
         let pre = pc.pre.take();
-        // as `finish` will set them: the next piece starts at the end of this one, with no left context
-        self.open0 = pc.b.max(pc.open0 + 1);
+        // as `finish` will set them: the next piece starts at the end of this one (cut at the cap: the overlap before
+        // it, the end-of-turn head asked only past it), with no left context
+        match (pc.full, self.overlap) {
+            (true, Some(o)) => {
+                self.open0 = pc.b.saturating_sub(o).max(pc.open0 + 1);
+                self.check_from = pc.b;
+            }
+            _ => self.open0 = pc.b.max(pc.open0 + 1),
+        }
         self.ctx = 0;
-        let (m, langs, lang, beam, a, b, host) = (self.m, &self.langs, self.lang, self.beam, pc.a, pc.b, self.host);
+        let (m, langs, lang, beam, bonus, a, b, host) = (self.m, &self.langs, self.lang, self.beam, self.bonus, pc.a, pc.b, self.host);
         let (audio, vf) = (&self.audio, &self.vf);
         let this = &*self;
         let (d, next) = std::thread::scope(|s| {
             let h = s.spawn(move || {
                 match_priority();
-                crate::host::with(host, || Self::decode(m, audio, vf, langs, lang, beam, a, b, pre))
+                crate::host::with(host, || Self::decode(m, audio, vf, langs, lang, beam, bonus, a, b, pre))
             });
             let next = this.scan_piece().map(|mut nx| {
                 if nx.last {
                     let d = this.decode_last(&mut nx);
+                    (nx, Some(d))
+                } else if nx.full && this.overlap.is_some() {
+                    // cut at the cap: where the piece after it starts does not depend on its words either
+                    let d = this.decode_here(&mut nx);
                     (nx, Some(d))
                 } else {
                     (nx, None)
@@ -319,13 +371,21 @@ impl Transcription<'_> {
             self.lang = l;
         }
         let tk: Vec<Token> = tk.iter().map(|t| Token { frame: map[(t.frame as usize).min(map.len() - 1)] as u32, ..*t }).collect();
-        // the left context's own words are dropped
-        let o0 = (pc.open0 as i64 * FR) as f64 / SR as f64 - 0.02;
+        // the left context's own words are dropped, and those before the last seam
+        let o0 = ((pc.open0 as i64 * FR) as f64 / SR as f64 - 0.02).max((self.floor as i64 * FR) as f64 / SR as f64);
         let mut ws: Vec<W> = words(&self.m.asr.pieces, &tk, 0.0).into_iter().filter(|w| w.t >= o0).collect();
         if let (Some(t), Some(w)) = (pc.heard, ws.last_mut()) {
             heard_until(w, t);
         }
-        let (keep, next, ctx) = if !pc.full || ws.len() < 2 {
+        let (keep, next, ctx) = if let (true, Some(o)) = (pc.full, self.overlap) {
+            // cut at the cap: the next piece starts o before the cut, whatever the words; this piece's words before
+            // the seam are kept, the next one's from it
+            let s = seam(&ws, pc.b, o, &self.m.asr.langs[self.lang]);
+            let st = (s as i64 * FR) as f64 / SR as f64;
+            self.floor = s;
+            self.check_from = pc.b;
+            (ws.iter().take_while(|w| w.t < st).count(), pc.b.saturating_sub(o), 0)
+        } else if !pc.full || ws.len() < 2 {
             // a sentence end or the end of the audio
             if pc.end {
                 if let Some(last) = ws.last_mut() {
@@ -368,7 +428,7 @@ impl Transcription<'_> {
                 d
             } else if pipelined && pc.last {
                 self.decode_last(&mut pc)
-            } else if pipelined && !pc.full {
+            } else if pipelined && (!pc.full || self.overlap.is_some()) {
                 self.decode_beside_next(&mut pc)
             } else {
                 self.decode_here(&mut pc)
@@ -393,4 +453,66 @@ impl Transcription<'_> {
 /// Frame halfway between word j and j + 1.
 fn cut(ws: &[W], j: usize) -> usize {
     ((ws[j].te + ws[j + 1].t) / 2.0 / 0.04 + 0.5) as usize
+}
+
+/// Where a piece cut at the cap at frame `b` hands over to the next one, which starts `o` frames before the cut: the
+/// cut after its last sentence end in [b - o + 1 s, b - 1 s], else after its largest pause between words in
+/// [b - o + 4 s, b - 1 s], else b - 1 s (frames). With the 6 s overlap: its last 5 s but one, its last 2 s but one.
+fn seam(ws: &[W], b: usize, o: usize, lang: &LangInfo) -> usize {
+    let sec = (SR / FR) as usize;
+    let lo = b.saturating_sub(o);
+    let pairs = 0..ws.len().saturating_sub(1);
+    let in_end = |c: usize| c >= lo + sec && c + sec <= b;
+    let in_pause = |c: usize| c >= lo + 4 * sec && c + sec <= b;
+    let gap = |j: usize| ws[j + 1].t - ws[j].te;
+    pairs.clone().rev().find(|&j| is_end(&ws[j].w, lang) && in_end(cut(ws, j))).map(|j| cut(ws, j))
+        .or_else(|| pairs.filter(|&j| in_pause(cut(ws, j))).max_by(|&x, &y| gap(x).total_cmp(&gap(y))).map(|j| cut(ws, j)))
+        .unwrap_or(b.saturating_sub(sec))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::LangInfo;
+
+    fn w(text: &str, t: f64, te: f64) -> W {
+        W { w: text.into(), t, te, ..W::default() }
+    }
+
+    // a piece cut at the cap at frame 625 (25 s), 6 s of overlap: sentence ends in [500, 600], gaps in [575, 600]
+
+    #[test]
+    fn seam_takes_the_last_sentence_end_in_its_region() {
+        // ends cut at 520 and 600
+        let ws = [w("One.", 19.0, 20.7), w("Two", 20.9, 22.0), w("three.", 22.1, 23.9), w("Four", 24.1, 24.8)];
+        assert_eq!(cut(&ws, 0), 520);
+        assert_eq!(cut(&ws, 2), 600);
+        assert_eq!(seam(&ws, 625, 150, &LangInfo::new("en")), 600);
+    }
+
+    #[test]
+    fn seam_ignores_a_sentence_end_too_early() {
+        // an end cut at 490 (before the region); a gap cut at 580
+        let ws = [w("One.", 18.0, 19.5), w("two", 19.7, 23.0), w("three", 23.4, 24.6)];
+        assert_eq!(cut(&ws, 0), 490);
+        assert_eq!(cut(&ws, 1), 580);
+        assert_eq!(seam(&ws, 625, 150, &LangInfo::new("en")), 580);
+    }
+
+    #[test]
+    fn seam_takes_the_largest_gap_late_enough() {
+        // gaps cut at 560 (1.0 s, too early), 580 (0.3 s) and 595 (0.5 s)
+        let ws = [w("a", 20.0, 21.9), w("b", 22.9, 23.05), w("c", 23.35, 23.55), w("d", 24.05, 24.5)];
+        assert_eq!((cut(&ws, 0), cut(&ws, 1), cut(&ws, 2)), (560, 580, 595));
+        assert_eq!(seam(&ws, 625, 150, &LangInfo::new("en")), 595);
+    }
+
+    #[test]
+    fn seam_without_words_is_a_second_before_the_end() {
+        let en = LangInfo::new("en");
+        assert_eq!(seam(&[], 625, 150, &en), 600);
+        assert_eq!(seam(&[w("one", 20.0, 24.9)], 625, 150, &en), 600);
+        // words, but no end and no gap in their regions
+        assert_eq!(seam(&[w("one", 10.0, 12.0), w("two", 12.2, 24.9)], 625, 150, &en), 600);
+    }
 }

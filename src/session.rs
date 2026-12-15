@@ -339,10 +339,11 @@ impl<'m> Session<'m> {
             return;
         }
         let t0 = self.now();
-        // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later);
-        // in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while sentence-end / finish use opt.beam
+        // the search on this thread: other threads sleep through its small steps (fewer cycles, a few ms later); no
+        // bonus (a file's passes have one); in low_cpu mode, mid-sentence live refreshes use greedy (beam 1), while
+        // sentence-end / finish use opt.beam
         let beam = if self.opt.low_cpu && !final_pass { 1 } else { self.opt.beam };
-        let (tk, picked) = self.m.full(&x, &self.langs, beam, true);
+        let (tk, picked) = self.m.full(&x, &self.langs, beam, true, 0.0);
         if let Some(l) = picked.filter(|&l| l != self.lang) {
             // the model picked another language: the stream follows
             self.lang = l;

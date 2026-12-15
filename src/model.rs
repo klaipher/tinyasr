@@ -1876,7 +1876,11 @@ impl Model {
     /// gets that state again instead of a new decoder step (the same token with another duration lands in a later
     /// frame), texts compare from their ends, and each hypothesis' best tokens come from one pass (the first index on
     /// equal scores).
-    fn beam_tdt(&self, dur: &Linear, enc: &[f32], t: usize, lang: usize, beam: usize) -> Vec<Token> {
+    ///
+    /// `bonus` is added for every written token in each comparison (pruning, a hypothesis' candidates, the final pick;
+    /// the log-probabilities themselves are unchanged), so a path that jumps over speech with blanks cannot undercut
+    /// the one that writes it: a file's passes 0.2, a live session's 0 (the search as it was).
+    fn beam_tdt(&self, dur: &Linear, enc: &[f32], t: usize, lang: usize, beam: usize, bonus: f32) -> Vec<Token> {
         let ep = self.joiner.enc.apply(enc, t);
         let mut ihc = IhCache::default();
         let (out, ids) = &self.joiner.out[lang];
@@ -1904,13 +1908,14 @@ impl Model {
         // decoder states of texts advanced in the last `max_dur` frames: (frame, the text's ids, the state)
         let mut memo: Vec<(usize, Vec<u32>, alloc::sync::Arc<Decoding>)> = Vec::new();
         let max_dur = dur.n().saturating_sub(1);
+        let rank = |h: &TdtHyp| h.logp + bonus * h.toks.len() as f32;
         for i in 0..t {
             let mut cur = core::mem::take(&mut buckets[i]);
             for _round in 0..=TDT_MAX_SYM {
                 if cur.is_empty() {
                     break;
                 }
-                cur.sort_by(|a, b| b.logp.total_cmp(&a.logp));
+                cur.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
                 cur.truncate(beam);
                 {  // decoder step for the survivors only, as one batch; a text advanced shortly before: its state again
                     memo.retain(|m| m.0 + max_dur >= i);
@@ -1967,7 +1972,8 @@ impl Model {
                         }
                     }
                     let n = beam.min(cand.len());
-                    cand.select_nth_unstable_by(n - 1, |a, b| b.0.total_cmp(&a.0));
+                    let crank = |c: &(f32, usize, usize)| c.0 + if ids[c.1] != 0 { bonus } else { 0.0 };
+                    cand.select_nth_unstable_by(n - 1, |a, b| crank(b).total_cmp(&crank(a)));
                     for &(score, k, d) in &cand[..n] {
                         let id = ids[k];
                         let mut nh = hy.clone();
@@ -1996,7 +2002,7 @@ impl Model {
                 if i + 1 >= t { push(&mut done, hy) } else { push(&mut buckets[i + 1], hy) }
             }
         }
-        done.iter().max_by(|a, b| a.logp.total_cmp(&b.logp)).map(|h| h.toks.clone()).unwrap_or_default()
+        done.iter().max_by(|a, b| rank(a).total_cmp(&rank(b))).map(|h| h.toks.clone()).unwrap_or_default()
     }
 
     fn start_beam(&self, lang: usize) -> Vec<Hyp> {
@@ -2052,10 +2058,10 @@ impl Model {
     /// (RNN-T: modified_beam_search; TDT: over tokens and durations), else greedy. `serial_dec`: the search runs on
     /// this thread alone (the encoder still on all): its steps are small, and the other threads sleep through it
     /// instead of spinning between them (live re-decodes on a phone: ~10% fewer cycles, words ~7 ms later). The same
-    /// results either way.
-    pub fn full(&self, audio: &[f32], lang: usize, beam: usize, serial_dec: bool) -> Vec<Token> {
+    /// results either way. `bonus`: the TDT beam search's per written token (`search`).
+    pub fn full(&self, audio: &[f32], lang: usize, beam: usize, serial_dec: bool, bonus: f32) -> Vec<Token> {
         match self.encode_audio(audio, lang) {
-            Some((enc, te)) => self.search(&enc, te, lang, beam, serial_dec),
+            Some((enc, te)) => self.search(&enc, te, lang, beam, serial_dec, bonus),
             None => Vec::new(),
         }
     }
@@ -2070,12 +2076,14 @@ impl Model {
         Some(self.encode_full(&feats, t, lang))
     }
 
-    /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1.
-    pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool) -> Vec<Token> {
+    /// The decoding of an encoder output (`te` frames): beam search, or greedy for `beam` 1. `bonus`: added per
+    /// written token in the TDT beam search's comparisons (`beam_tdt`; a file 0.2, a live session 0); the RNN-T beam
+    /// search and greedy decoding have none.
+    pub fn search(&self, enc: &[f32], te: usize, lang: usize, beam: usize, serial_dec: bool, bonus: f32) -> Vec<Token> {
         let search = || {
             if beam > 1 {
                 if let Some(dur) = &self.dur {
-                    return self.beam_tdt(dur, enc, te, lang, beam);
+                    return self.beam_tdt(dur, enc, te, lang, beam, bonus);
                 }
                 let mut hyps = self.start_beam(lang);
                 self.beam_rnnt(enc, te, lang, &mut hyps, 0, beam);
