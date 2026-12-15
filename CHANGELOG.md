@@ -11,6 +11,23 @@ head commit when the app repositories pin them. Commits that change only these t
 
 ## Unreleased
 
+Source: branch `nanogram` (r1215/core237), the seven tinyasr patches of Telegram for macOS 13.5.0
+(`scripts/telegram-ios-macos.patch`, applied there at build time on 58acbfd) taken here as code commits on the version 7
+base, so no app patches a copy of the crate. Not pinned by an app yet.
+
+- 0001 host encoder per file (`tinyasr_file_set_encoder`, `tinyasr_encode_own`); 0002 faster whole-file passes (pieces
+  beside the scan, the VAD in one batch, shared-state TDT beam search); 0003 whole-file output changes (25 s pieces,
+  6 s of overlap, search bonus 0.2; `TINYASR_FILE_LEGACY=1` restores the old output); 0004 stage timers
+  (`TINYASR_PROFILE`, `tinyasr_prof_*`); 0005 `SpeechVad` / `Speech` / `Transcription::with_speech` (C:
+  `tinyasr_speech_new`, `tinyasr_speech_free`, `tinyasr_file_new_speech`); 0006 the end-of-turn head reuses the greedy
+  search's LSTM state; 0007 a piece cut at the cap is searched beside the scan.
+- Merged by hand with version 7: the VAD batch (0002, 0005) uses each pack's `vad_on` / `vad_off`
+  (`Speech::of` takes them; `SpeechVad`, which runs before a pack is known, uses the defaults 0.5 / 0.35); the search
+  bonus argument (0003) sits beside `low_cpu`'s greedy mid-sentence beam in `Session::redecode`; the `vad_thresholds`
+  test and 0006's head test both stay. Not compiled or run here: cargo needs a host build.
+
+## Unreleased (version 7 base)
+
 Source: branch `nanogram` on upstream 5144cc9 (library version 7; Telegram-Android 13.4.4's pin), merged with a merge
 commit (no rebase, no force), with records commits on top (the merge has git's default message, e84f890). Not pinned by
 an app yet. Owner decision 2026-12-07: tinyasr moves to library version 7 on iOS, Mac and Android together. This

@@ -34,3 +34,11 @@ one code commit is left, our Accelerate commit (3 files, +108/-3, checked 2026-1
   Accelerate.framework, and the engine's host suite (`ChatInputDictationEngineTests`) runs the real models on it: with
   the feature, a threaded stream's end-of-utterance probability differs from one thread's in the third decimal
   (`TinyLibrariesTests.testAStreamOnThreadsWritesAsOnOne` compares it to 0.01).
+
+### The macOS 13.5.0 patch set (seven patches, taken as code commits)
+- What: host encoder, faster and bit-compatible whole-file passes, whole-file output changes, stage timers, the VAD
+  alone (`SpeechVad`) and the end-of-turn head's state reuse, as in Telegram for macOS 13.5.0's
+  `scripts/telegram-ios-macos.patch`. The VAD batch uses the pack's `vad_on` / `vad_off` (version 7).
+- Where: `src/{file,host,lib,model,prof,session,vad,ffi}.rs`, `include/tinyasr.h` (commits of branch `nanogram`).
+- Upstream: yes, each is a separate commit that could be sent as is.
+- Sync: no copy or patch in the app repositories: the apps pin this branch (single source).
