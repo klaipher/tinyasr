@@ -1151,6 +1151,16 @@ pub struct Hyp {
     pending: bool, // TDT beam: the last token is not yet in `dec` (advanced only if the hypothesis survives pruning)
 }
 
+/// A TDT beam-search hypothesis: as `Hyp`, but its decoder state is shared by the candidates made from it, and copied
+/// only when one of them is advanced (`Arc::make_mut`).
+#[derive(Clone)]
+struct TdtHyp {
+    dec: alloc::sync::Arc<Decoding>,
+    logp: f32,
+    toks: Vec<Token>,
+    pending: bool, // the last token is not yet in `dec` (advanced only if the hypothesis survives pruning)
+}
+
 pub struct Model {
     head: Option<Head>,
     embed: Embed,
@@ -1857,6 +1867,15 @@ impl Model {
         }
     }
 
+    /// TDT beam search (NeMo's `default` TDT beam, as the server scores): per frame, the `beam` best hypotheses each
+    /// extended by their `beam` best (token, duration) pairs; a pair lands in the bucket of the frame it jumps to
+    /// (duration 0: the same frame, next round, at most TDT_MAX_SYM rounds); equal texts merge (log-add).
+    ///
+    /// Faster than copying every hypothesis for every candidate, with the same decisions: a candidate shares its
+    /// parent's decoder state (copied only when it is advanced), a text advanced within the last `durations - 1` frames
+    /// gets that state again instead of a new decoder step (the same token with another duration lands in a later
+    /// frame), texts compare from their ends, and each hypothesis' best tokens come from one pass (the first index on
+    /// equal scores).
     fn beam_tdt(&self, dur: &Linear, enc: &[f32], t: usize, lang: usize, beam: usize) -> Vec<Token> {
         let ep = self.joiner.enc.apply(enc, t);
         let mut ihc = IhCache::default();
@@ -1866,9 +1885,9 @@ impl Model {
             let lse = crate::kernels::log_sum_exp(v, m);
             v.iter().map(|x| x - lse).collect::<Vec<f32>>()
         };
-        let same = |a: &Hyp, b: &Hyp| a.toks.len() == b.toks.len() && a.toks.iter().zip(&b.toks).all(|(x, y)| x.id == y.id);
+        let same = |a: &TdtHyp, b: &TdtHyp| a.toks.len() == b.toks.len() && a.toks.iter().rev().zip(b.toks.iter().rev()).all(|(x, y)| x.id == y.id);
         // merge `hy` into `list` (log-add on equal text)
-        let push = |list: &mut Vec<Hyp>, hy: Hyp| {
+        let push = |list: &mut Vec<TdtHyp>, hy: TdtHyp| {
             if let Some(o) = list.iter_mut().find(|o| same(o, &hy)) {
                 let (a, b) = (o.logp.max(hy.logp), o.logp.min(hy.logp));
                 o.logp = a + (1.0 + exp(b - a)).ln();
@@ -1876,12 +1895,15 @@ impl Model {
                 list.push(hy);
             }
         };
-        let mut buckets: Vec<Vec<Hyp>> = (0..t).map(|_| Vec::new()).collect();
-        let mut done: Vec<Hyp> = Vec::new();
+        let mut buckets: Vec<Vec<TdtHyp>> = (0..t).map(|_| Vec::new()).collect();
+        let mut done: Vec<TdtHyp> = Vec::new();
         if t == 0 {
             return Vec::new();
         }
-        buckets[0] = self.start_beam(lang);
+        buckets[0] = vec![TdtHyp { dec: alloc::sync::Arc::new(Decoding::new(self, lang)), logp: 0.0, toks: Vec::new(), pending: false }];
+        // decoder states of texts advanced in the last `max_dur` frames: (frame, the text's ids, the state)
+        let mut memo: Vec<(usize, Vec<u32>, alloc::sync::Arc<Decoding>)> = Vec::new();
+        let max_dur = dur.n().saturating_sub(1);
         for i in 0..t {
             let mut cur = core::mem::take(&mut buckets[i]);
             for _round in 0..=TDT_MAX_SYM {
@@ -1890,14 +1912,26 @@ impl Model {
                 }
                 cur.sort_by(|a, b| b.logp.total_cmp(&a.logp));
                 cur.truncate(beam);
-                {  // decoder step for the survivors only, as one batch
+                {  // decoder step for the survivors only, as one batch; a text advanced shortly before: its state again
+                    memo.retain(|m| m.0 + max_dur >= i);
+                    for h in cur.iter_mut().filter(|h| h.pending) {
+                        let hit = memo.iter().find(|m| m.1.len() == h.toks.len() && m.1.iter().rev().zip(h.toks.iter().rev()).all(|(a, b)| *a == b.id));
+                        if let Some(m) = hit {
+                            h.dec = m.2.clone();
+                            h.pending = false;
+                        }
+                    }
                     let pend: Vec<u32> = cur.iter().filter(|h| h.pending).map(|h| h.toks.last().unwrap().id).collect();
-                    let mut decs: Vec<&mut Decoding> = cur.iter_mut().filter(|h| h.pending).map(|h| { h.pending = false; &mut h.dec }).collect();
+                    let mut decs: Vec<&mut Decoding> = cur.iter_mut().filter(|h| h.pending).map(|h| alloc::sync::Arc::make_mut(&mut h.dec)).collect();
                     self.advance_batch(&mut decs, &pend, &mut ihc);
+                    for h in cur.iter_mut().filter(|h| h.pending) {
+                        h.pending = false;
+                        memo.push((i, h.toks.iter().map(|t| t.id).collect(), h.dec.clone()));
+                    }
                 }
-                let mut stay: Vec<Hyp> = Vec::new(); // zero-duration tokens: same frame, next round
+                let mut stay: Vec<TdtHyp> = Vec::new(); // zero-duration tokens: same frame, next round
                 let nh = cur.len();
-                let hrows = self.joint_rows(&ep, i, &cur.iter().map(|h| &h.dec).collect::<Vec<_>>());
+                let hrows = self.joint_rows(&ep, i, &cur.iter().map(|h| &*h.dec).collect::<Vec<_>>());
                 let lgall = out.apply(&hrows, nh);
                 let ldall = dur.apply(&hrows, nh);
                 let (vn, dn) = (lgall.len() / nh, ldall.len() / nh);
@@ -1906,10 +1940,25 @@ impl Model {
                     let ld = lsm(&ldall[hi * dn..(hi + 1) * dn]);
                     // this hypothesis' best `beam` (token, duration) pairs
                     let mut cand: Vec<(f32, usize, usize)> = Vec::new();
-                    let mut order: Vec<usize> = (0..lt.len()).collect();
-                    let kk = beam.min(order.len());
-                    order.select_nth_unstable_by(kk - 1, |a, b| lt[*b].total_cmp(&lt[*a]));
-                    for &k in &order[..kk] {
+                    // its kk best tokens, best first (one pass; the first index on equal scores)
+                    let kk = beam.min(lt.len()).min(16);
+                    let mut top = [(f32::MIN, 0usize); 16];
+                    let mut nt = 0;
+                    for (k, &v) in lt.iter().enumerate() {
+                        if nt == kk && !(v > top[kk - 1].0) {
+                            continue;
+                        }
+                        let mut j = if nt < kk { nt } else { kk - 1 };
+                        while j > 0 && v > top[j - 1].0 {
+                            top[j] = top[j - 1];
+                            j -= 1;
+                        }
+                        top[j] = (v, k);
+                        if nt < kk {
+                            nt += 1;
+                        }
+                    }
+                    for &(_, k) in &top[..nt] {
                         for (d, &l) in ld.iter().enumerate() {
                             if ids[k] == 0 && d == 0 {
                                 continue;
@@ -1941,13 +1990,13 @@ impl Model {
             for mut hy in cur {  // still on this frame after TDT_MAX_SYM zero-duration rounds: forced on by one frame
                 if hy.pending {
                     let id = hy.toks.last().map(|x| x.id).unwrap_or(0);
-                    self.advance(&mut hy.dec, id);
+                    self.advance(alloc::sync::Arc::make_mut(&mut hy.dec), id);
                     hy.pending = false;
                 }
                 if i + 1 >= t { push(&mut done, hy) } else { push(&mut buckets[i + 1], hy) }
             }
         }
-        Model::best(&done)
+        done.iter().max_by(|a, b| a.logp.total_cmp(&b.logp)).map(|h| h.toks.clone()).unwrap_or_default()
     }
 
     fn start_beam(&self, lang: usize) -> Vec<Hyp> {

@@ -148,3 +148,146 @@ pub fn im2col(x: &[f32], frames: usize, ch: usize, out_frames: usize, stride: us
     }
     col
 }
+
+impl Vad {
+    /// Speech probabilities of every whole 512-sample chunk of `a`, as `chunk` gives them one by one from a fresh
+    /// state, to the bit: everything before the LSTM cell depends only on the audio (the 64 samples of context are the
+    /// previous chunk's), so it runs for all chunks at once as a few large products; only the cell's recurrence runs
+    /// chunk by chunk. A whole-file pass's VAD in about a third of the time.
+    pub fn probs(&self, a: &[f32]) -> Vec<f32> {
+        let nc = a.len() / CHUNK;
+        if nc == 0 {
+            return Vec::new();
+        }
+        const T: usize = 4; // STFT frames per chunk: (64 + 512 + 64 - 256) / 128 + 1
+        // every chunk's STFT frames: context + chunk, reflect-padded by 64 on the right
+        let mut frames = vec![0.0; nc * T * 256];
+        let mut buf = [0.0f32; CTX + CHUNK + 64];
+        for k in 0..nc {
+            if k == 0 {
+                buf[..CTX].iter_mut().for_each(|v| *v = 0.0);
+            } else {
+                buf[..CTX].copy_from_slice(&a[k * CHUNK - CTX..k * CHUNK]);
+            }
+            buf[CTX..CTX + CHUNK].copy_from_slice(&a[k * CHUNK..(k + 1) * CHUNK]);
+            let n = CTX + CHUNK;
+            for i in 0..64 {
+                buf[n + i] = buf[n - 2 - i];
+            }
+            for i in 0..T {
+                frames[(k * T + i) * 256..(k * T + i + 1) * 256].copy_from_slice(&buf[i * 128..i * 128 + 256]);
+            }
+        }
+        let spec = gemm(&frames, nc * T, &self.basis, None);
+        drop(frames);
+        let mut h: Vec<f32> = spec.chunks_exact(258).flat_map(|r| (0..129).map(move |k| (r[k] * r[k] + r[129 + k] * r[129 + k]).sqrt())).collect();
+        drop(spec);
+        // the 4 convolutions, each chunk's frames on their own (padding inside the chunk)
+        let (mut fr, mut ch) = (T, 129);
+        for c in &self.convs {
+            let out_t = (fr - 1) / c.stride + 1;
+            let per = out_t * ch * 3; // one chunk's rows
+            let g = 64; // chunks per task
+            let mut col = crate::pool::any(nc * per);
+            crate::par::chunks_mut(&mut col, g * per, nc * per, |blk, dst| {
+                for (i, d) in dst.chunks_exact_mut(per).enumerate() {
+                    let k = blk * g + i;
+                    im2col_into(&h[k * fr * ch..(k + 1) * fr * ch], fr, ch, c.stride, d);
+                }
+            });
+            h = gemm(&col, nc * out_t, &c.w, Some(&c.b));
+            h.iter_mut().for_each(|v| *v = v.max(0.0));
+            (fr, ch) = (out_t, c.w.n);
+        }
+        // one frame of 128 per chunk: the cell's input product for all chunks, then the recurrence
+        let gi = gemm(&h, nc, &self.w_ih, Some(&self.b));
+        let (mut hs, mut cs) = (vec![0.0; H], vec![0.0; H]);
+        let mut out = Vec::with_capacity(nc);
+        for k in 0..nc {
+            let gh = gemm(&hs, 1, &self.w_hh, None);
+            let g0 = &gi[k * 4 * H..(k + 1) * 4 * H];
+            for j in 0..H {
+                let g = |q: usize| g0[q * H + j] + gh[q * H + j];
+                let (i, f, c, o) = (sigmoid(g(0)), sigmoid(g(1)), tanh(g(2)), sigmoid(g(3)));
+                cs[j] = f * cs[j] + i * c;
+                hs[j] = o * tanh(cs[j]);
+            }
+            let z: f32 = hs.iter().zip(&self.out_w).map(|(h, w)| h.max(0.0) * w).sum::<f32>() + self.out_b;
+            out.push(sigmoid(z));
+        }
+        out
+    }
+}
+
+/// `im2col` into `col` (output frames x ch * 3, written whole).
+fn im2col_into(x: &[f32], frames: usize, ch: usize, stride: usize, col: &mut [f32]) {
+    for (t, row) in col.chunks_exact_mut(ch * 3).enumerate() {
+        for j in 0..3 {
+            let src = (t * stride + j) as isize - 1;
+            if src < 0 || src as usize >= frames {
+                for i in 0..ch {
+                    row[i * 3 + j] = 0.0;
+                }
+                continue;
+            }
+            let s = &x[src as usize * ch..(src as usize + 1) * ch];
+            for (i, v) in s.iter().enumerate() {
+                row[i * 3 + j] = *v;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Speech, then 30 s of synthetic audio (tones, noise, silence, a 0.2 s burst), so the VAD's probabilities swing
+    /// both ways: Silero hears no speech in the synthetic part alone (0.09 at most). The speech is a 16 kHz mono 16-bit
+    /// WAV at `TINYASR_TEST_SPEECH` (the dictation engine's `en-talk.wav`: about a minute, with pauses).
+    fn audio() -> Vec<f32> {
+        let Some(path) = std::env::var_os("TINYASR_TEST_SPEECH") else {
+            panic!("TINYASR_TEST_SPEECH: the path of a 16 kHz mono 16-bit WAV of speech");
+        };
+        let wav = std::fs::read(path).unwrap();
+        let data = wav.windows(4).position(|w| w == b"data").expect("a WAV data chunk") + 8;
+        let mut a: Vec<f32> = wav[data..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        let sr = 16000;
+        let mut s: u32 = 12345;
+        for i in 0..30 * sr {
+            let t = i as f32 / sr as f32;
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            let noise = (s >> 8) as f32 / (1u32 << 24) as f32 * 2.0 - 1.0;
+            let v = match (i / sr) % 6 {
+                0 => 0.3 * (2.0 * core::f32::consts::PI * 220.0 * t).sin() + 0.2 * (2.0 * core::f32::consts::PI * 660.0 * t).sin(),
+                1 => 0.2 * noise,
+                2 => 0.0,
+                3 => 0.5 * (2.0 * core::f32::consts::PI * (150.0 + 100.0 * (3.0 * t).sin()) * t).sin() * (1.0 + (7.0 * t).sin()) / 2.0,
+                4 => if i % sr < sr / 5 { 0.8 * noise } else { 0.001 * noise },
+                _ => 0.05 * noise + 0.3 * (2.0 * core::f32::consts::PI * 440.0 * t).sin() * ((t * 2.0).floor() as i32 % 2) as f32,
+            };
+            a.push(v);
+        }
+        a
+    }
+
+    /// The batched pass gives every chunk the probability `chunk` gives it from a fresh state, bit for bit.
+    #[test]
+    fn batched_probs_equal_chunked() {
+        let Some(path) = std::env::var_os("TINYASR_TEST_VAD") else {
+            panic!("TINYASR_TEST_VAD: the path of silero_vad.onnx");
+        };
+        let vad = Vad::from_onnx(&std::fs::read(path).unwrap()).unwrap();
+        let a = audio();
+        let batched = vad.probs(&a);
+        let mut st = VadState::new();
+        let one: Vec<f32> = (0..a.len() / CHUNK).map(|k| vad.chunk(&mut st, &a[k * CHUNK..(k + 1) * CHUNK])).collect();
+        assert_eq!(batched.len(), one.len());
+        let (lo, hi) = one.iter().fold((f32::MAX, f32::MIN), |(l, h), &p| (l.min(p), h.max(p)));
+        assert!(hi > 0.9 && lo < 0.1, "the audio swings both ways: {lo}..{hi}");
+        for (k, (x, y)) in batched.iter().zip(&one).enumerate() {
+            assert_eq!(x.to_bits(), y.to_bits(), "chunk {k}: {x} vs {y}");
+        }
+        assert!(vad.probs(&a[..CHUNK - 1]).is_empty());
+    }
+}
