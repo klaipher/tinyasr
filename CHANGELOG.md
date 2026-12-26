@@ -11,6 +11,15 @@ head commit when the app repositories pin them. Commits that change only these t
 
 ## Unreleased
 
+- Upstream 70dc778 merged (2026-12-26, r1226): library version 8, the commit Telegram-Android 13.4.6 pins. New: an
+  optional paragraph model (`tinyasr_set_para`, `models/tinypar.tpar.gz`; the "replace" event comes only when it is
+  set), a second encoder type (Zapformer) and two model packs (pl-cs-sk, bg-sr-hr-bs-sl-mk). Conflicts in `src/file.rs`
+  and `src/model.rs`: `Transcription` keeps our pieces beside the scan and reads one piece ahead for the paragraph
+  model; the host encoder (0001) is used only for packs without a Zapformer. Upstream main (version 10, another
+  recognition interface) is not taken: no released app uses it. Checked: `cargo test --release --lib` with
+  `models/en-ru-uk.tzf`, the VAD and a WAV of speech: 26 of 26; with `--features accelerate` 25 of 26,
+  `batched_probs_equal_chunked` compares bits and differs in the seventh digit, as Accelerate may.
+
 Source: branch `nanogram` (r1215/core237), the seven tinyasr patches of Telegram for macOS 13.5.0
 (`scripts/telegram-ios-macos.patch`, applied there at build time on 58acbfd) taken here as code commits on the version 7
 base, so no app patches a copy of the crate. Not pinned by an app yet.

@@ -72,6 +72,9 @@ pub struct Transcription<'m> {
     #[cfg(feature = "std")]
     host: Option<crate::host::Host>, // the host's encoder for this file's full-context passes
     pending: Option<(Piece, Option<Decoded>)>, // the next piece, scanned (and, the last one, decoded) beside a decode
+    para: crate::tinypar::ParaState,
+    ahead: alloc::collections::VecDeque<(Vec<Word>, usize)>, // pieces decoded ahead (4) while a paragraph model is set
+    eof: bool,
 }
 
 /// A piece's tokens, the language picked and the frame map.
@@ -160,6 +163,9 @@ impl<'m> Transcription<'m> {
             #[cfg(feature = "std")]
             host: None,
             pending: None,
+            para: crate::tinypar::ParaState::new(),
+            ahead: alloc::collections::VecDeque::new(),
+            eof: false,
         }
     }
 
@@ -201,6 +207,27 @@ impl Iterator for Transcription<'_> {
     type Item = Vec<Word>;
 
     fn next(&mut self) -> Option<Vec<Word>> {
+        let m = self.m;
+        let Some(para) = &m.para else {
+            return self.piece();
+        };
+        // up to 4 pieces ahead (~10-16 sentences): the paragraph model reads what comes after a boundary too
+        while !self.eof && self.ahead.len() < 5 {
+            match self.piece() {
+                Some(w) => self.ahead.push_back((w, self.lang)),
+                None => self.eof = true,
+            }
+        }
+        let (words, lang) = self.ahead.pop_front()?;
+        let after: Vec<Word> = self.ahead.iter().flat_map(|(w, _)| w.iter().cloned()).collect();
+        let after = crate::tinypar::ParaState::split_texts(&after);
+        Some(self.para.format_piece(para, words, &after, m.code(lang)))
+    }
+}
+
+impl Transcription<'_> {
+    /// The next piece's words, as the recognizer gives them.
+    fn piece(&mut self) -> Option<Vec<Word>> {
         let m = self.m;
         crate::prof::time(crate::prof::NEXT, || {
             #[cfg(feature = "std")]
