@@ -1,6 +1,6 @@
 # How this tinyasr differs from upstream
 
-Upstream: https://github.com/dkaraush/tinyasr. Base: 70dc778 (library version 8, the commit
+Upstream: https://github.com/dkaraush/tinyasr. Base: 70dc778 (library version 9, the commit
 Telegram-Android 13.4.6 pins; merged 2026-12-26). Before: 5144cc9 (library version 7, the commit Telegram-Android 13.4.4
 pins; merged 2026-12-07 into the version 6 branch, owner decision 2026-12-07: tinyasr moves to version 7 on iOS, Mac and
 Android together; 58acbfd, Telegram-iOS 13.5's pin, stays reachable). Ours: branch `nanogram`; against upstream 5144cc9
