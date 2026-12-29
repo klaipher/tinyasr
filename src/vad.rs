@@ -16,7 +16,7 @@ pub const CHUNK: usize = 512;
 const CTX: usize = 64;
 const H: usize = 128;
 /// Chunks `next_probs` takes at once (8 s).
-const BLOCK: usize = 256;
+pub const BLOCK: usize = 256;
 
 struct Conv {
     w: Packed, // out x (in * 3), [in channel][tap]
@@ -157,6 +157,7 @@ impl Vad {
     /// previous chunk's), so it runs for all chunks at once as a few large products; only the cell's recurrence runs
     /// chunk by chunk (with Accelerate to rounding, not to the bit: it rounds a row by the size of its batch). A
     /// whole-file pass's VAD in about a third of the time.
+    #[cfg(test)]
     pub fn probs(&self, a: &[f32]) -> Vec<f32> {
         self.next_probs(&mut VadState::new(), a)
     }

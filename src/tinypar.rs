@@ -711,6 +711,7 @@ fn join_words(ws: &[Word]) -> String {
 }
 
 /// Streaming / sliding-window paragrapher shared by both `Session` (live) and `Transcription` (full file).
+#[cfg_attr(test, derive(Clone, PartialEq))]
 pub(crate) struct ParaState {
     hist_sents: Vec<String>,
     para_sents: usize,
@@ -852,6 +853,29 @@ impl ParaState {
         out
     }
 
+    /// Whether [`Self::format_piece`] would ask the model about a sentence of `ws` now (the same steps, without the
+    /// model): if not, it reads no lookahead, and the piece comes out the same before the pieces after it are decoded
+    /// (a recording's first ~300 characters, sentences going on from the piece before).
+    pub(crate) fn reads_lookahead(&self, ws: &[Word]) -> bool {
+        let (mut first, mut prev_ended, mut total) = (self.hist_sents.is_empty(), self.prev_ended, self.total_chars);
+        for sp in split_into_sentences(ws.to_vec()) {
+            let text = join_words(&sp);
+            if text.is_empty() {
+                continue;
+            }
+            let ends_here = sp.last().is_some_and(|w| is_sent_end(&w.text));
+            total += text.chars().count();
+            let merged = !first && (!prev_ended || starts_lowercase(&text));
+            first = false;
+            prev_ended = ends_here;
+            if merged || total < MIN_PARA_CHARS {
+                continue;
+            }
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn split_texts(ws: &[Word]) -> Vec<String> {
         split_into_sentences(ws.to_vec()).into_iter().map(|p| join_words(&p)).filter(|s| !s.is_empty()).collect()
     }
@@ -976,11 +1000,22 @@ impl TinyPar {
 mod tests {
     use super::*;
 
+    /// The paragraph model (models/tinypar.tpar.gz, unpacked) at TINYASR_TEST_PARA; without it these tests check nothing.
+    fn file() -> Option<Vec<u8>> {
+        let p = std::env::var_os("TINYASR_TEST_PARA");
+        if p.is_none() {
+            std::eprintln!("TINYASR_TEST_PARA is not set: nothing checked");
+        }
+        p.map(|p| std::fs::read(p).expect("TINYASR_TEST_PARA"))
+    }
+
+    fn model() -> Option<TinyPar> {
+        file().map(|b| TinyPar::from_bytes(&b).expect("load TPAR4"))
+    }
+
     #[test]
     fn tpar4_load_and_predict() {
-        let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
-        let Ok(bytes) = std::fs::read(p) else { return };
-        let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
+        let Some(m) = model() else { return };
         assert_eq!(m.lang_id("en"), m.lang_id("en-US"));
         assert_eq!(m.lang_id("zh-Hans"), m.lang_id("zh"));
         let sents = [
@@ -1021,7 +1056,7 @@ mod tests {
         bad_sc.resize(bad_sc.len() + 2048, 0);
         assert!(TinyPar::from_bytes(&bad_sc).is_err());
         // Truncated real file
-        if let Ok(bytes) = std::fs::read("/home/uriel/projects/voice/tinypar_v5_q4g64.tpar") {
+        if let Some(bytes) = file() {
             assert!(TinyPar::from_bytes(&bytes[..bytes.len() - 10]).is_err());
             assert!(TinyPar::from_bytes(&bytes[..100]).is_err());
         }
@@ -1029,9 +1064,7 @@ mod tests {
 
     #[test]
     fn never_breaks_mid_sentence_across_pieces() {
-        let p = "/home/uriel/projects/voice/tinypar_v5_q4g64.tpar";
-        let Ok(bytes) = std::fs::read(p) else { return };
-        let m = TinyPar::from_bytes(&bytes).expect("load TPAR4");
+        let Some(m) = model() else { return };
         let mk = |s: &str| -> Vec<Word> {
             s.split_whitespace()
                 .map(|w| Word { text: String::from(w), start: 0.0, end: 0.1, join: false })
@@ -1049,12 +1082,24 @@ mod tests {
         ];
         // 1. Streaming ParaState::format_piece (full-file mode)
         let mut st = ParaState::new();
-        let mut out_stream = Vec::new();
+        let (mut out_stream, mut needed) = (Vec::new(), Vec::new());
         for (i, pc) in pieces.iter().enumerate() {
             let la: Vec<Word> = pieces[i + 1..].iter().flatten().cloned().collect();
             let la_sents = ParaState::split_texts(&la);
-            out_stream.extend(st.format_piece(&m, pc.clone(), &la_sents, "ru"));
+            // a piece that needs nothing of what follows comes out the same without it, and leaves the same state
+            let mut alone = st.clone();
+            let needs = st.reads_lookahead(pc);
+            let words = st.format_piece(&m, pc.clone(), &la_sents, "ru");
+            if !needs {
+                let same = |a: &[Word], b: &[Word]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.text == b.text && a.join == b.join);
+                assert!(same(&words, &alone.format_piece(&m, pc.clone(), &[], "ru")), "piece {i}");
+                assert!(alone == st, "piece {i}");
+            }
+            needed.push(needs);
+            out_stream.extend(words);
         }
+        // under 300 characters nothing is asked; a piece that goes on inside a sentence neither
+        assert_eq!(needed, [false, false, false, true, false, true]);
         let joined_stream = out_stream.iter().map(|w| w.text.as_str()).collect::<Vec<_>>().join(" ");
         assert!(
             joined_stream.contains("если вы пользуетесь,"),

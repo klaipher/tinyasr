@@ -252,14 +252,13 @@ impl SpeechVad {
 
     /// `audio`'s (16 kHz) speech flags.
     pub fn speech(&self, audio: &[f32]) -> Speech {
-        Speech::of(audio, file::DEFAULT_VAD_ON, file::DEFAULT_VAD_OFF, |a| {
-            #[cfg(feature = "std")]
-            let r = par::enter(self.exec.as_ref(), || self.vad.probs(a));
-            #[cfg(not(feature = "std"))]
-            let r = self.vad.probs(a);
-            pool::clear();
-            r
-        })
+        let mut s = Speech::of(audio, file::DEFAULT_VAD_ON, file::DEFAULT_VAD_OFF);
+        #[cfg(feature = "std")]
+        par::enter(self.exec.as_ref(), || s.hear(&self.vad, usize::MAX));
+        #[cfg(not(feature = "std"))]
+        s.hear(&self.vad, usize::MAX);
+        pool::clear();
+        s
     }
 }
 

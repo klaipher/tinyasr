@@ -1,6 +1,6 @@
 //! A finished recording: only the full-context pass, piece by piece.
 //!
-//! Silero VAD marks speech over the whole file first. Then each piece runs from the end of the last one to the end of the sentence: a pause where
+//! Silero VAD marks speech, 8 s at a time, as far as the pieces need it (`Speech`). Each piece runs from the end of the last one to the end of the sentence: a pause where
 //! the end-of-turn head says the speaker has finished (asked at 0.24 s into each pause, as live), or 3 s of silence; at
 //! most 25 s. It is decoded with the live session's pause compression (a piece the head ended: from the encoder output
 //! the head read, `next_here`). After a piece cut at 25 s the next one starts 6 s before the cut, whatever the words;
@@ -25,7 +25,7 @@ use crate::model::{LangInfo, Token};
 
 use crate::session::{CAP, FR, PAD, SR, close, compress, longest_pause, open_end};
 use crate::text::{W, balance_quotes, cap, end_mark, heard_until, is_end, show_quotes, spans, trim_trail, units, words};
-use crate::vad::CHUNK;
+use crate::vad::{BLOCK, CHUNK, Vad, VadState};
 use crate::{Models, Word, allowed};
 
 /// Frames of silence that end a sentence.
@@ -55,8 +55,7 @@ fn legacy() -> bool {
 /// Recognition of a whole recording; an iterator over its pieces' final words, in order.
 pub struct Transcription<'m> {
     m: &'m Models,
-    audio: Vec<f32>, // whole frames
-    vf: Vec<bool>,
+    speech: Speech,
     lang: usize,
     langs: Vec<usize>, // places among the model's languages; the recognizer picks among them for each piece
     beam: usize,
@@ -86,42 +85,72 @@ pub(crate) const DEFAULT_VAD_ON: f32 = 0.5;
 pub(crate) const DEFAULT_VAD_OFF: f32 = 0.35;
 
 /// A recording's audio (whole 40 ms frames) and its speech flags per frame (Silero VAD, from p > vad_on until
-/// p <= vad_off, as live): what a file starts from. [`Transcription::new`] makes it with the pack's VAD and thresholds;
-/// [`crate::SpeechVad`] makes it before the pack and the language are known (a message: beside its language ID), with
-/// the default thresholds (0.5 / 0.35), the same flags for every pack that sets none.
+/// p <= vad_off, as live): what a file starts from. [`Transcription::new`] makes it with the pack's VAD and thresholds and
+/// hears the audio as the pieces need it, so a long recording's first words do not wait for all of it;
+/// [`crate::SpeechVad`] makes it before the pack and the language are known (a message: beside its language ID), heard
+/// to the end, with the default thresholds (0.5 / 0.35), the same flags for every pack that sets none.
 pub struct Speech {
     audio: Vec<f32>,
-    vf: Vec<bool>,
+    vf: Vec<bool>, // as far as heard
+    st: VadState,  // where the VAD is: its state, the chunks heard, whether it is in speech
+    chunks: usize,
+    on: bool,
+    vad_on: f32,
+    vad_off: f32,
 }
 
 impl Speech {
-    /// `audio` (16 kHz) padded to whole frames, and its flags from `probs` (the VAD's probability per chunk).
-    /// `vad_on` / `vad_off`: the pack's thresholds (`Models::asr`; [`DEFAULT_VAD_ON`] / [`DEFAULT_VAD_OFF`] where no pack
-    /// is known yet).
-    pub(crate) fn of(audio: &[f32], vad_on: f32, vad_off: f32, probs: impl FnOnce(&[f32]) -> Vec<f32>) -> Speech {
-        let vad = crate::prof::start();
-        crate::prof::event(|| format!("vad ({:.1} s of audio)", audio.len() as f64 / SR as f64));
-        let mut a = audio.to_vec();
-        a.resize(a.len().div_ceil(FR as usize) * FR as usize, 0.0);
-        // speech flags per 40 ms frame, from p > vad_on until p <= vad_off (as live): every chunk's probability at
-        // once, as the chunks one by one give them
-        let probs = probs(&a);
-        let mut vf = Vec::with_capacity(a.len() / FR as usize);
-        let (mut on, mut done, mut k) = (false, 0, 0);
-        for f in 0..a.len() / FR as usize {
-            let end = (f + 1) * FR as usize;
-            while done + CHUNK <= end {
-                let p = probs[k];
-                k += 1;
-                on = p > vad_on || (on && p > vad_off);
-                done += CHUNK;
+    /// `audio` (16 kHz) padded to whole frames, nothing heard yet. `vad_on` / `vad_off`: the pack's thresholds
+    /// (`Models::asr`; [`DEFAULT_VAD_ON`] / [`DEFAULT_VAD_OFF`] where no pack is known yet).
+    pub(crate) fn of(audio: &[f32], vad_on: f32, vad_off: f32) -> Speech {
+        let whole = audio.len().div_ceil(FR as usize) * FR as usize;
+        let mut a = Vec::with_capacity(whole); // (resized after `to_vec`, it would grow to twice the recording)
+        a.extend_from_slice(audio);
+        a.resize(whole, 0.0);
+        Speech { audio: a, vf: Vec::with_capacity(whole / FR as usize), st: VadState::new(), chunks: 0, on: false, vad_on, vad_off }
+    }
+
+    /// All frames.
+    fn frames(&self) -> usize {
+        self.audio.len() / FR as usize
+    }
+
+    /// Hears on until frame `to` (or the end), whole blocks of the VAD at a time: the flags do not depend on how far
+    /// each call goes.
+    pub(crate) fn hear(&mut self, vad: &Vad, to: usize) {
+        let to = to.min(self.frames());
+        while self.vf.len() < to {
+            let t = crate::prof::start();
+            let left = &self.audio[self.chunks * CHUNK..];
+            let probs = vad.next_probs(&mut self.st, &left[..left.len().min(BLOCK * CHUNK)]);
+            crate::prof::aux(crate::prof::VAD, probs.len() * CHUNK / 16);
+            for p in probs {
+                self.chunks += 1;
+                // the frames that end before this chunk does
+                while (self.vf.len() + 1) * (FR as usize) < self.chunks * CHUNK {
+                    self.vf.push(self.on);
+                }
+                self.on = p > self.vad_on || (self.on && p > self.vad_off);
             }
-            vf.push(on);
+            if self.audio.len() - self.chunks * CHUNK < CHUNK {
+                self.vf.resize(self.frames(), self.on);
+            }
+            crate::prof::stop(crate::prof::VAD, t);
+            crate::prof::event(|| format!("heard to {:.2} s", self.vf.len() as f64 * 0.04));
         }
-        crate::prof::stop(crate::prof::VAD, vad);
-        crate::prof::aux(crate::prof::VAD, a.len() / 16);
-        crate::prof::event(|| "vad done".into());
-        Speech { audio: a, vf }
+    }
+
+    /// Hears as far as the piece that starts at frame `from` may need: to its first speech, `cap` frames on from it, and
+    /// a second more (pauses are looked into past their end).
+    fn hear_piece(&mut self, vad: &Vad, from: usize, cap: usize) {
+        let mut at = from;
+        while at < self.frames() {
+            self.hear(vad, at + 1);
+            match self.vf[at..].iter().position(|v| *v) {
+                Some(i) => return self.hear(vad, at + i + cap + (SR / FR) as usize),
+                None => at = self.vf.len(),
+            }
+        }
     }
 
     /// The flags (tests).
@@ -135,19 +164,17 @@ impl<'m> Transcription<'m> {
     /// `audio`: 16 kHz. `langs`: as for [`crate::Session::new`] (with several, the recognizer picks for each piece).
     /// `beam`: beam width of the decoding ([`crate::DEFAULT_BEAM`]; 1: greedy, fastest).
     pub fn new(m: &'m Models, audio: &[f32], langs: &[&str], beam: usize) -> Transcription<'m> {
-        let speech = Speech::of(audio, m.asr.vad_on, m.asr.vad_off, |a| m.with_threads(|| m.vad.probs(a)));
-        Transcription::with_speech(m, speech, langs, beam)
+        Transcription::with_speech(m, Speech::of(audio, m.asr.vad_on, m.asr.vad_off), langs, beam)
     }
 
-    /// As [`Transcription::new`], from the recording's [`Speech`] made already (the VAD doesn't run again).
+    /// As [`Transcription::new`], from the recording's [`Speech`] made already (the VAD doesn't run again on what it has
+    /// heard).
     pub fn with_speech(m: &'m Models, speech: Speech, langs: &[&str], beam: usize) -> Transcription<'m> {
-        let Speech { audio: a, vf } = speech;
         let langs = allowed(m, langs);
         let legacy = legacy();
         Transcription {
             m,
-            audio: a,
-            vf,
+            speech,
             lang: langs[0],
             langs,
             beam: beam.max(1),
@@ -183,7 +210,7 @@ impl<'m> Transcription<'m> {
 
     /// Audio length (s).
     pub fn duration(&self) -> f32 {
-        self.audio.len() as f32 / SR as f32
+        self.speech.audio.len() as f32 / SR as f32
     }
 
     /// Where the next piece starts (s): progress.
@@ -193,7 +220,7 @@ impl<'m> Transcription<'m> {
 
     /// The words out, timed by [`spans`] from the last word given out.
     fn out(&mut self, ws: &[W]) -> Vec<Word> {
-        let vf = &self.vf;
+        let vf = &self.speech.vf;
         let ws = units(ws.to_vec(), self.m.asr.langs[self.lang].units); // Khmer syllables, Chinese characters
         let sp = spans(&ws, self.last_end, |f| usize::try_from(f).ok().and_then(|i| vf.get(i).copied()));
         if let Some(&(_, e)) = sp.last() {
@@ -211,8 +238,9 @@ impl Iterator for Transcription<'_> {
         let Some(para) = &m.para else {
             return self.piece();
         };
-        // up to 4 pieces ahead (~10-16 sentences): the paragraph model reads what comes after a boundary too
-        while !self.eof && self.ahead.len() < 5 {
+        // up to 4 pieces ahead (~10-16 sentences): the paragraph model reads what comes after a boundary too. A piece it
+        // is not asked about (a recording's first ~300 characters) goes out at once: the same words, sooner
+        while !self.eof && self.ahead.len() < 5 && self.ahead.front().is_none_or(|(w, _)| self.para.reads_lookahead(w)) {
             match self.piece() {
                 Some(w) => self.ahead.push_back((w, self.lang)),
                 None => self.eof = true,
@@ -294,14 +322,15 @@ impl Transcription<'_> {
     }
 
     fn scan_piece_(&self) -> Option<Piece> {
-        let n = self.vf.len();
+        let n = self.speech.frames();
         // one language: when the end-of-turn head ends the sentence, the piece is decoded from the encoder output the
         // head has just read: one encoder pass, not two. That audio ends 0.24 s into the pause, with no silence added
         // (the head needs it so: with 0.8 s more silence heard, its P falls from ~0.95 to ~0.4); the words come out
         // the same or better (FLEURS, LibriSpeech, Golos, VOA: WER within +-0.3 of decoding the piece again with the
         // silence added, no last words lost)
         let share = self.langs.len() == 1 && self.m.asr.has_head();
-        let first = (self.open0..n).find(|&i| self.vf[i])?;
+        // (heard far enough: `hear_piece`)
+        let first = (self.open0..self.speech.vf.len()).find(|&i| self.speech.vf[i])?;
         crate::prof::event(|| format!("scan from {:.2} s", self.open0 as f64 * 0.04));
         // the piece: up to 3 s of silence, at most the cap of audio from its first speech
         let cap_end = first + self.cap;
@@ -309,15 +338,15 @@ impl Transcription<'_> {
         let mut pre = None; // the frame map and encoder output the head read
         let mut heard = None; // and where its audio stops (s)
         while b < n && b < cap_end && quiet < LONG {
-            quiet = if self.vf[b] { 0 } else { quiet + 1 };
+            quiet = if self.speech.vf[b] { 0 } else { quiet + 1 };
             b += 1;
             // 0.24 s into a pause: has the speaker finished? (the turn so far, <= 30 s; ended at 0.48 s of silence;
             // after a cut at the cap only past it: a pause in the overlap was asked already, for the longer turn)
-            if quiet == 6 && b > self.check_from && self.m.asr.has_head() && self.vf[b..(b + 6).min(n)].iter().all(|v| !v) {
+            if quiet == 6 && b > self.check_from && self.m.asr.has_head() && self.speech.vf[b..(b + 6).min(n)].iter().all(|v| !v) {
                 let shared = share && self.ctx == 0;
                 let p = if shared {
                     // the turn as a decoding hears it (long silences cut), up to this point of the pause
-                    let (mut x, map) = compress(&self.audio[self.open0 * FR as usize..b * FR as usize], &self.vf[self.open0..b], self.open0 as i64);
+                    let (mut x, map) = compress(&self.speech.audio[self.open0 * FR as usize..b * FR as usize], &self.speech.vf[self.open0..b], self.open0 as i64);
                     x.truncate(map.len() * FR as usize);
                     let es = crate::prof::start();
                     let e = self.m.asr.encode_audio(&x, self.lang);
@@ -332,7 +361,7 @@ impl Transcription<'_> {
                 } else {
                     let from = self.open0.max(b.saturating_sub(750));
                     crate::prof::aux(crate::prof::EOU_FRESH, (b - from) * 40);
-                    crate::prof::time(crate::prof::EOU_FRESH, || self.m.eou(&self.audio[from * FR as usize..b * FR as usize], self.lang))
+                    crate::prof::time(crate::prof::EOU_FRESH, || self.m.eou(&self.speech.audio[from * FR as usize..b * FR as usize], self.lang))
                 };
                 crate::prof::event(|| format!("eou at {:.2} s: p {:?} ({})", b as f64 * 0.04, p, if shared { "shared" } else { "fresh" }));
                 if p.is_some_and(|p| p > 0.5) {
@@ -376,7 +405,7 @@ impl Transcription<'_> {
     #[cfg(all(feature = "std", not(target_family = "wasm")))]
     fn encode_here(&self, pc: &mut Piece) {
         // as `decode` compresses it for `full` (the padding kept: the scan's checks trim it, a decode doesn't)
-        let (x, map) = compress(&self.audio[pc.a * FR as usize..pc.b * FR as usize], &self.vf[pc.a..pc.b], pc.a as i64);
+        let (x, map) = compress(&self.speech.audio[pc.a * FR as usize..pc.b * FR as usize], &self.speech.vf[pc.a..pc.b], pc.a as i64);
         crate::prof::event(|| format!("encode {:.2}-{:.2} s here, its search on the decode thread", pc.a as f64 * 0.04, pc.b as f64 * 0.04));
         if let Some(e) = self.m.asr.encode_audio(&x, self.lang) {
             pc.pre = Some((map, e));
@@ -386,7 +415,7 @@ impl Transcription<'_> {
     /// A piece decoded here, alone.
     fn decode_here(&self, pc: &mut Piece) -> Decoded {
         let pre = pc.pre.take();
-        Self::decode(self.m, &self.audio, &self.vf, &self.langs, self.lang, self.beam, self.bonus, pc.a, pc.b, pre)
+        Self::decode(self.m, &self.speech.audio, &self.speech.vf, &self.langs, self.lang, self.beam, self.bonus, pc.a, pc.b, pre)
     }
 
     /// The closing end-of-turn P of a piece the audio ends inside (as live: the turn with at least 0.24 s of silence
@@ -406,7 +435,7 @@ impl Transcription<'_> {
     #[cfg(all(feature = "std", not(target_family = "wasm")))]
     fn decode_last(&self, pc: &mut Piece) -> Decoded {
         let pre = pc.pre.take();
-        let (m, audio, vf, langs, lang, beam, bonus, host) = (self.m, &self.audio, &self.vf, &self.langs, self.lang, self.beam, self.bonus, self.host);
+        let (m, audio, vf, langs, lang, beam, bonus, host) = (self.m, &self.speech.audio, &self.speech.vf, &self.langs, self.lang, self.beam, self.bonus, self.host);
         let (a, b, open0, quiet) = (pc.a, pc.b, pc.open0, pc.quiet);
         crate::prof::event(|| format!("last piece {:.2}-{:.2} s decoded here, its closing check on a thread", a as f64 * 0.04, b as f64 * 0.04));
         let (d, p) = std::thread::scope(|s| {
@@ -445,8 +474,9 @@ impl Transcription<'_> {
             _ => self.open0 = pc.b.max(pc.open0 + 1),
         }
         self.ctx = 0;
+        self.speech.hear_piece(&self.m.vad, self.open0, self.cap);
         let (m, langs, lang, beam, bonus, a, b, host) = (self.m, &self.langs, self.lang, self.beam, self.bonus, pc.a, pc.b, self.host);
-        let (audio, vf) = (&self.audio, &self.vf);
+        let (audio, vf) = (&self.speech.audio, &self.speech.vf);
         let this = &*self;
         crate::prof::event(|| format!("piece {:.2}-{:.2} s to the decode thread, the next scanned here", a as f64 * 0.04, b as f64 * 0.04));
         let (d, next) = std::thread::scope(|s| {
@@ -521,7 +551,7 @@ impl Transcription<'_> {
                 // finished, "..." if not
                 let p = match pc.closing {
                     Some(p) => p,
-                    None => Self::closing_p(self.m, &self.audio, self.lang, pc.open0, pc.b, pc.quiet),
+                    None => Self::closing_p(self.m, &self.speech.audio, self.lang, pc.open0, pc.b, pc.quiet),
                 };
                 if let (Some(p), Some(w)) = (p, ws.last_mut()) {
                     w.w = close(&w.w, p > 0.5, &self.m.asr.langs[self.lang]);
@@ -540,11 +570,14 @@ impl Transcription<'_> {
     }
 
     fn next_here(&mut self) -> Option<Vec<Word>> {
-        let pipelined = self.pipelined();
+        let (m, pipelined) = (self.m, self.pipelined());
         loop {
             let (mut pc, done) = match self.pending.take() {
                 Some(p) => p,
-                None => (self.scan_piece()?, None),
+                None => {
+                    self.speech.hear_piece(&m.vad, self.open0, self.cap);
+                    (self.scan_piece()?, None)
+                }
             };
             let (tk, picked, map) = if let Some(d) = done {
                 d
@@ -647,7 +680,7 @@ mod tests {
         let m = Models::load(crate::Files { asr: &asr, vad: &vad }).unwrap();
         let data = wav.windows(4).position(|w| w == b"data").expect("a WAV data chunk") + 8;
         let a: Vec<f32> = wav[data..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
-        let own = Transcription::new(&m, &a, &["en"], 2);
+        let mut own = Transcription::new(&m, &a, &["en"], 2);
         let alone = crate::SpeechVad::load(&vad).unwrap();
         let mut threaded = crate::SpeechVad::load(&vad).unwrap();
         threaded.set_parallel_for(3, |n, task: &(dyn Fn(usize) + Sync)| {
@@ -658,11 +691,16 @@ mod tests {
             })
         });
         for speech in [alone.speech(&a), threaded.speech(&a)] {
-            assert_eq!(speech.flags(), &own.vf[..]);
+            // heard in one go, and as far as asked each time
+            for to in [1, 2, 300, 301, usize::MAX] {
+                own.speech.hear(&m.vad, to);
+                assert_eq!(&speech.flags()[..own.speech.vf.len()], own.speech.flags());
+            }
+            assert_eq!(own.speech.vf.len(), own.speech.frames());
             assert!(speech.flags().iter().any(|v| *v) && speech.flags().iter().any(|v| !*v), "speech and pauses");
         }
         let words = |f: Transcription| f.flatten().map(|w| (w.text, w.start.to_bits(), w.end.to_bits())).collect::<Vec<_>>();
-        let expected = words(own);
+        let expected = words(Transcription::new(&m, &a, &["en"], 2));
         assert!(!expected.is_empty());
         assert_eq!(words(Transcription::with_speech(&m, threaded.speech(&a), &["en"], 2)), expected);
     }
