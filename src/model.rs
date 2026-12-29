@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use crate::compat::F32Ext;
 use crate::fbank::{BINS, Fbank};
 use crate::pool::{copy, give, zeros};
-use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm, ln, sigmoid, tanh};
+use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm, sigmoid, tanh};
 use alloc::format;
 
 // ---------------------------------------------------------------------------------------------- weights
@@ -322,28 +322,12 @@ impl<'a> Tensors<'a> {
 // ---------------------------------------------------------------------------------------------- pieces
 
 /// log(1 + e^x), stable.
-#[inline(always)]
-fn softplus(x: f32) -> f32 {
-    x.max(0.0) + ln(1.0 + exp(-x.abs()))
-}
-
 fn swoosh_l(x: &mut [f32]) {
-    swoosh(x, 4.0, 0.035);
+    crate::kernels::swoosh(x, 1.0, 1.0, 4.0, 0.035);
 }
 
 fn swoosh_r(x: &mut [f32]) {
-    swoosh(x, 1.0, 0.313_261_7);
-}
-
-/// softplus(v - shift) - 0.08 v - c, in place.
-fn swoosh(x: &mut [f32], shift: f32, c: f32) {
-    #[cfg(target_arch = "aarch64")]
-    let x = {
-        let n = x.len() / 4 * 4;
-        crate::kernels::swoosh4(&mut x[..n], shift, c);
-        &mut x[n..]
-    };
-    crate::kernels::map(x, |v| softplus(v - shift) - 0.08 * v - c);
+    crate::kernels::swoosh(x, 1.0, 1.0, 1.0, 0.313_261_7);
 }
 
 /// BiasNorm: x * exp(log_scale) / rms(x - bias), per row.
@@ -359,7 +343,7 @@ impl BiasNorm {
     fn apply(&self, x: &mut [f32]) {
         let d = self.bias.len();
         for r in x.chunks_exact_mut(d) {
-            let ms = r.iter().zip(&self.bias).map(|(v, b)| (v - b) * (v - b)).sum::<f32>() / d as f32;
+            let ms = crate::kernels::sum_diff_sq(r, &self.bias) / d as f32;
             let s = self.scale / ms.sqrt();
             r.iter_mut().for_each(|v| *v *= s);
         }
@@ -497,11 +481,7 @@ impl AttnWeights {
                         *r = -1000.0;
                     }
                 }
-                let m = row.iter().cloned().fold(f32::MIN, f32::max);
-                crate::kernels::map(row, |v| exp(v - m));
-                let s = row.iter().fold(0.0, |s, v| s + v);
-                let inv = 1.0 / s;
-                row.iter_mut().for_each(|v| *v *= inv);
+                crate::kernels::softmax(row);
             }
             [qh, kh, pt].into_iter().for_each(give);
         });
@@ -708,9 +688,10 @@ impl Conv {
                 let (l, r) = if t < k { (Some(i), Some(k - t + i)) } else { ((i < k).then_some(i), (i >= t - k).then(|| i - (t - k))) };
                 let row = |j: Option<usize>, half: usize| j.map(|j| &self.scale[(half * k + j) * d..(half * k + j + 1) * d]);
                 let (le, re) = (row(l, 0), row(r, 1));
-                for c in 0..d {
-                    let (le, re) = (le.map_or(0.0, |v| v[c]), re.map_or(0.0, |v| v[c]));
-                    a[c] += b[c] * (1.0 + le + re);
+                match (le, re) {
+                    (None, None) => a.iter_mut().zip(&b).for_each(|(a, b)| *a += b),
+                    (Some(e), None) | (None, Some(e)) => a.iter_mut().zip(&b).zip(e).for_each(|((a, b), e)| *a += b * (1.0 + e)),
+                    (Some(le), Some(re)) => a.iter_mut().zip(&b).zip(le.iter().zip(re)).for_each(|((a, b), (le, re))| *a += b * (1.0 + le + re)),
                 }
             }
             swoosh_r(&mut yo);

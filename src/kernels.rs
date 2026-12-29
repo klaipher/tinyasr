@@ -23,6 +23,9 @@ const SMALL: usize = 16;
 #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
 mod accelerate;
 
+mod elementwise;
+pub use elementwise::{sigmoid_inplace, silu, softmax, sum_diff_sq, sum_sq, swoosh};
+
 #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
 pub mod sme;
 
@@ -367,6 +370,7 @@ pub fn exp(x: f32) -> f32 {
 /// ln for x > 0 (normal): x = m 2^e with m in [sqrt(1/2), sqrt 2), ln m = 2 atanh(s), s = (m - 1) / (m + 1), as an odd
 /// series to s^11 (|s| < 0.172: rel. err < 1e-8). Branch-free so loops over it vectorize, unlike the libm call.
 #[inline(always)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))] // arm64: `elementwise`
 pub fn ln(x: f32) -> f32 {
     let b = x.to_bits();
     // exponent relative to sqrt(1/2), so the mantissa lands in [sqrt(1/2), sqrt 2)
@@ -376,41 +380,6 @@ pub fn ln(x: f32) -> f32 {
     let z = s * s;
     let p = 2.0 + z * (0.666_666_7 + z * (0.4 + z * (0.285_714_3 + z * (0.222_222_2 + z * 0.181_818_2))));
     e as f32 * core::f32::consts::LN_2 + s * p
-}
-
-/// `swoosh` (model.rs) on NEON, 4 values at a time: softplus(v - shift) - 0.08 v - c with softplus(y) =
-/// max(y, 0) + ln(1 + e^-|y|): e^-|y| with the polynomial of `exp`, ln(1 + e) with one polynomial in e (e <= 1), within
-/// ~2e-7 of the scalar form. x.len() a multiple of 4.
-#[cfg(target_arch = "aarch64")]
-#[allow(unsafe_code, clippy::approx_constant)]
-pub fn swoosh4(x: &mut [f32], shift: f32, c: f32) {
-    use core::arch::aarch64::*;
-    assert!(x.len() % 4 == 0);
-    // SAFETY: NEON is mandatory on aarch64; every access is a whole 4-value chunk of x.
-    unsafe {
-        let f = |v: f32| vdupq_n_f32(v);
-        for ch in x.chunks_exact_mut(4) {
-            let v = vld1q_f32(ch.as_ptr());
-            let y = vsubq_f32(v, f(shift));
-            // e^-|y| = 2^i 2^t (as `exp`)
-            let t = vmaxq_f32(vminq_f32(vmulq_f32(vnegq_f32(vabsq_f32(y)), f(core::f32::consts::LOG2_E)), f(126.0)), f(-126.0));
-            let i = vrndmq_f32(t);
-            let fr = vsubq_f32(t, i);
-            let mut p = f(0.001_333_355);
-            for k in [0.009_618_129, 0.055_504_11, 0.240_226_5, 0.693_147_2, 1.0] {
-                p = vfmaq_f32(f(k), p, fr);
-            }
-            let e = vmulq_f32(vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(i), vdupq_n_s32(127)))), p);
-            // ln(1 + e) for e in (0, 1]: e q(e), q of degree 7 (near-minimax fit, abs. err ~1e-7 with the rounding)
-            let mut q = f(-0.006_452_612_6);
-            for k in [0.036_084_52, -0.095_322_49, 0.167_647_85, -0.240_730_76, 0.331_798_26, -0.499_874_06, 0.999_996_4] {
-                q = vfmaq_f32(f(k), q, e);
-            }
-            let ln = vmulq_f32(e, q);
-            let sp = vaddq_f32(vmaxq_f32(y, f(0.0)), ln);
-            vst1q_f32(ch.as_mut_ptr(), vsubq_f32(vsubq_f32(sp, vmulq_f32(f(0.08), v)), f(c)));
-        }
-    }
 }
 
 /// Runs `f` (inlined) with this CPU's vector extensions on, so the loops in it that LLVM vectorizes use them (x86-64:
@@ -445,6 +414,7 @@ pub fn vector<R>(f: impl FnOnce() -> R) -> R {
 
 /// x = f(x) for every value, vectorized (`vector`).
 #[inline(always)]
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))] // arm64: `elementwise`
 pub fn map(x: &mut [f32], f: impl Fn(f32) -> f32) {
     vector(#[inline(always)] || x.iter_mut().for_each(|v| *v = f(*v)));
 }
@@ -3950,22 +3920,6 @@ mod tests {
                 continue;
             }
             assert_eq!(exp(x).to_bits(), plain(x).to_bits(), "{x}");
-        }
-    }
-
-    #[cfg(target_arch = "aarch64")]
-    #[test]
-    fn swoosh_neon_matches_scalar() {
-        let mut seed = 3;
-        let x: Vec<f32> = (0..4096).map(|i| if i < 64 { (i as f32 - 32.0) * 3.0 } else { rnd(&mut seed) * 20.0 }).collect();
-        for (shift, c) in [(4.0, 0.035), (1.0, 0.313_261_7)] {
-            let mut y = x.clone();
-            swoosh4(&mut y, shift, c);
-            for (a, &v) in y.iter().zip(&x) {
-                let sp = (v - shift).max(0.0) + ln(1.0 + exp(-(v - shift).abs()));
-                let want = sp - 0.08 * v - c;
-                assert!((a - want).abs() <= 4e-7 * (1.0 + want.abs()), "{v}: {a} vs {want}");
-            }
         }
     }
 

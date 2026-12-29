@@ -31,8 +31,8 @@ const FEW_ROWS: usize = 2;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
 
-/// The tests' own switch and counter, per thread (tests run side by side). `TEST_MIN`: the smallest product that goes
-/// to the unit, `usize::MAX`: none; it overrides `wanted` and `min_work`, and such a thread waits for a busy unit.
+// The tests' own switch and counter, per thread (tests run side by side). `TEST_MIN`: the smallest product that goes
+// to the unit, `usize::MAX`: none; it overrides `wanted` and `min_work`, and such a thread waits for a busy unit.
 #[cfg(test)]
 std::thread_local! {
     pub(super) static TEST_MIN: core::cell::Cell<Option<usize>> = const { core::cell::Cell::new(None) };

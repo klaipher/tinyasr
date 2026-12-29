@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 #[cfg(not(feature = "std"))]
 use crate::compat::{F32Ext, F64Ext};
-use crate::kernels::{Linear, Packed, QuantF, Weight, exp, gemm, gemm_into, ln, map, sigmoid};
+use crate::kernels::{Linear, Packed, QuantF, Weight, gemm, gemm_into, sigmoid_inplace, silu, softmax, sum_sq};
 use crate::model::{Data, R, SHAPE, Tensors};
 use crate::pool::{copy, give, zeros};
 
@@ -17,19 +17,9 @@ const FW: usize = 19; // frequency width after the 3 front-end 3x3 convolutions
 const C3: usize = 128; // channels out of conv.5 / into ConvNeXt
 const NUM_FREQS: usize = 64;
 
-#[inline(always)]
-fn softplus(x: f32) -> f32 {
-    x.max(0.0) + ln(1.0 + exp(-x.abs()))
-}
-
 /// Swash(x) = 0.25 * softplus(4*x - 1.0) - 0.08 * x - 0.07831542175, in place.
 fn swash(x: &mut [f32]) {
-    map(x, |v| 0.25 * softplus(4.0 * v - 1.0) - 0.08 * v - 0.078_315_42);
-}
-
-/// SiLU(x) = x * sigmoid(x), in place.
-fn silu(x: &mut [f32]) {
-    map(x, |v| v * sigmoid(v));
+    crate::kernels::swoosh(x, 0.25, 4.0, 1.0, 0.078_315_42);
 }
 
 #[inline(always)]
@@ -82,10 +72,7 @@ impl RmsNorm {
     fn apply(&self, x: &mut [f32], d: usize) {
         let inv_d = 1.0 / d as f32;
         for row in x.chunks_exact_mut(d) {
-            let mut s = 0.0f32;
-            for &v in row.iter() {
-                s += v * v;
-            }
+            let s = sum_sq(row);
             let mult = self.scale / (s * inv_d + self.eps2).sqrt();
             for v in row.iter_mut() {
                 *v *= mult;
@@ -119,10 +106,7 @@ impl CausalSeqNorm {
         let inv_d = 1.0 / d as f32;
         let mut run = self.ballast_sum;
         for (t, row) in x.chunks_exact_mut(d).enumerate() {
-            let mut s = 0.0f32;
-            for &v in row.iter() {
-                s += v * v;
-            }
+            let s = sum_sq(row);
             run += s * inv_d;
             let len = self.ballast_frames + (t + 1) as f32;
             let mult = self.scale * (len / run.max(1e-12)).sqrt() + self.offset;
@@ -373,19 +357,17 @@ impl ZapConv {
         for v in xs.iter_mut() {
             *v *= 3.0;
         }
-        let xy = self.in_proj.apply(&xs, t);
+        let mut xy = self.in_proj.apply(&xs, t);
         give(xs);
 
         // Split (x_part, y_gate) and compute causal cumsum for weighted_mean
         let mut x_part = zeros(t * d);
         let mut y_gate = zeros(t * d);
         for i in 0..t {
-            let src = &xy[i * 2 * d..(i + 1) * 2 * d];
-            x_part[i * d..(i + 1) * d].copy_from_slice(&src[..d]);
-            let yg = &mut y_gate[i * d..(i + 1) * d];
-            for c in 0..d {
-                yg[c] = sigmoid(src[d + c]);
-            }
+            let (src, gate) = xy[i * 2 * d..(i + 1) * 2 * d].split_at_mut(d);
+            x_part[i * d..(i + 1) * d].copy_from_slice(src);
+            sigmoid_inplace(gate);
+            y_gate[i * d..(i + 1) * d].copy_from_slice(gate);
         }
         give(xy);
 
@@ -482,16 +464,17 @@ impl ZapAttn {
         let rwb = gemm(&self.rel_w, h * pd, &basis_p, None);
 
         // Value & gates: vg_in_proj(x_vg) -> (t x 3*vdim)
-        let vg = self.vg_in_proj.apply(x_vg, t);
+        let mut vg = self.vg_in_proj.apply(x_vg, t);
         let mut v_all = zeros(t * vdim);
         let mut g_out = zeros(t * vdim);
         for i in 0..t {
-            let src = &vg[i * 3 * vdim..(i + 1) * 3 * vdim];
+            let (src, gates) = vg[i * 3 * vdim..(i + 1) * 3 * vdim].split_at_mut(vdim);
+            sigmoid_inplace(gates);
             let vd_dst = &mut v_all[i * vdim..(i + 1) * vdim];
             let go_dst = &mut g_out[i * vdim..(i + 1) * vdim];
             for c in 0..vdim {
-                vd_dst[c] = src[c] * sigmoid(src[vdim + c]);
-                go_dst[c] = sigmoid(src[2 * vdim + c]);
+                vd_dst[c] = src[c] * gates[c];
+                go_dst[c] = gates[vdim + c];
             }
         }
         give(vg);
@@ -554,27 +537,12 @@ impl ZapAttn {
                 } else {
                     (0, t)
                 };
-                let mut mx = f32::NEG_INFINITY;
-                for j in 0..t {
-                    let mut v = srow[j] + prow[j];
-                    if j < lo_j || j >= hi_j {
-                        v = -1000.0;
-                    }
-                    srow[j] = v;
-                    if v > mx {
-                        mx = v;
-                    }
-                }
-                let mut sum = 0.0f32;
-                for j in 0..t {
-                    let e = exp(srow[j] - mx);
-                    srow[j] = e;
-                    sum += e;
-                }
-                let inv = 1.0 / sum;
-                for j in 0..t {
-                    srow[j] *= inv;
-                }
+                // outside the chunk's reach: no weight
+                srow[..lo_j].fill(0.0);
+                srow[hi_j..].fill(0.0);
+                let near = &mut srow[lo_j..hi_j];
+                add(near, &prow[lo_j..hi_j]);
+                softmax(near);
             }
 
             // out_h = scores (t x t) @ vh (t x vd) -> gemm needs vh^T (vd x t)
