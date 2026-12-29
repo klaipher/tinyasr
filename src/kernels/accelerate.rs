@@ -1,9 +1,13 @@
 //! `Packed` products on Accelerate (`accelerate` feature, Apple targets): `cblas_sgemm`, which Apple runs on the CPU's
-//! matrix unit (AMX from A13 / M1, SME on M4 / A18 class) where there is one, and on NEON elsewhere. One call on the
-//! calling thread (the matrix unit is shared by a cluster's cores, so splitting a product across threads gains
-//! nothing). Sums run in another order than the panel kernel's: results agree with it to float rounding, not bit for
-//! bit, and are the same for any thread count. The host links Accelerate.framework.
+//! matrix unit (AMX from A13 / M1, SME on M4 / A18 class) where there is one, and on NEON elsewhere. A product is one
+//! call, not split by `par` (a cluster's cores share the matrix unit), so results are the same for any thread count.
+//! On an M4 Accelerate stays on the calling thread up to about half a billion multiply-adds (the products of a pass
+//! with integer weights are far smaller) and adds threads of its own from about a billion. Sums run in another order
+//! than the panel kernel's: results agree with it to float rounding, not bit for bit. The host links
+//! Accelerate.framework.
 #![allow(unsafe_code)]
+
+use super::{Right, View};
 
 #[link(name = "Accelerate", kind = "framework")]
 unsafe extern "C" {
@@ -35,21 +39,25 @@ fn dim(v: usize) -> i32 {
     i32::try_from(v).expect("tinyasr: matrix dimension out of range")
 }
 
-/// out (m x n, written whole; m = a.len() / k) = a (m x k) * w^T (+ bias per column), w: n x k rows.
-pub fn gemm_rows(a: &[f32], w: &[f32], n: usize, k: usize, bias: Option<&[f32]>, out: &mut [f32]) {
-    let m = if k == 0 { 0 } else { a.len() / k };
-    assert!(w.len() >= n * k && out.len() >= m * n);
-    match bias {
-        Some(bias) => out[..m * n].chunks_exact_mut(n.max(1)).for_each(|r| r.copy_from_slice(&bias[..n])),
-        None => out[..m * n].fill(0.0),
-    }
+/// out (m x n, written whole) = `scale` a (m x k) times b^T (n rows of k) or b (k rows of n), + `bias` per column.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm(m: usize, n: usize, k: usize, scale: f32, a: View, b: View, right: Right, bias: Option<&[f32]>, out: &mut [f32]) {
     if m == 0 || n == 0 || k == 0 {
-        return;
+        return out.fill(0.0);
+    }
+    let (trans, b_rows, b_cols) = if right == Right::Rows { (TRANS, n, k) } else { (NO_TRANS, k, n) };
+    // rows `stride` apart end inside the slice
+    let fits = |len: usize, rows: usize, cols: usize, stride: usize| cols <= stride && len >= cols && (len - cols) / stride >= rows - 1;
+    assert!(fits(a.data.len(), m, k, a.stride) && fits(b.data.len(), b_rows, b_cols, b.stride) && fits(out.len(), m, n, n));
+    let out = &mut out[..m * n];
+    match bias {
+        Some(bias) => out.chunks_exact_mut(n).for_each(|r| r.copy_from_slice(&bias[..n])),
+        None => out.fill(0.0),
     }
     let beta = if bias.is_some() { 1.0 } else { 0.0 };
-    // SAFETY: a holds m x k values, w n x k, out m x n (asserted); cblas reads and writes only those (lda = ldb = k,
-    // ldc = n), and every dimension is at least 1.
+    // SAFETY: the rows of a, b and out lie inside their slices (asserted), cblas reads and writes only those, and every
+    // dimension is at least 1.
     unsafe {
-        cblas_sgemm(ROW_MAJOR, NO_TRANS, TRANS, dim(m), dim(n), dim(k), 1.0, a.as_ptr(), dim(k), w.as_ptr(), dim(k), beta, out.as_mut_ptr(), dim(n));
+        cblas_sgemm(ROW_MAJOR, NO_TRANS, trans, dim(m), dim(n), dim(k), scale, a.data.as_ptr(), dim(a.stride), b.data.as_ptr(), dim(b.stride), beta, out.as_mut_ptr(), dim(n));
     }
 }

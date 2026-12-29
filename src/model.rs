@@ -15,8 +15,8 @@ use alloc::vec::Vec;
 #[cfg(not(feature = "std"))]
 use crate::compat::F32Ext;
 use crate::fbank::{BINS, Fbank};
-use crate::pool::{copy, give, zeros};
-use crate::kernels::{Linear, Packed, Quant, QuantF, Weight, exp, gemm, sigmoid, tanh};
+use crate::pool::{any, copy, give, zeros};
+use crate::kernels::{Linear, Packed, Quant, QuantF, Right, View, Weight, exp, gemm_view, sigmoid, tanh};
 use alloc::format;
 
 // ---------------------------------------------------------------------------------------------- weights
@@ -452,16 +452,9 @@ impl AttnWeights {
         let mut out = zeros(h * t * tk);
         // heads: one task each
         crate::par::chunks_mut(&mut out, t * tk, h * t * tk * (qd + pd), |hh, out| {
-            let (mut qh, mut kh, mut pt) = (zeros(t * qd), zeros(tk * qd), zeros(pd * np));
-            // content scores: Q_h (t x qd) K_h^T, as one product
-            for i in 0..t {
-                qh[i * qd..(i + 1) * qd].copy_from_slice(&y[i * w + hh * qd..i * w + (hh + 1) * qd]);
-            }
-            for j in 0..tk {
-                kh[j * qd..(j + 1) * qd].copy_from_slice(&k[j * qdim + hh * qd..j * qdim + (hh + 1) * qd]);
-            }
-            // into this head's rows of the weights (no copy of its own)
-            crate::kernels::gemm_into(&qh, t, &Packed::from_rows(&kh, tk, qd), None, out);
+            let mut pt = zeros(pd * np);
+            // content scores: Q_h (t x qd) K_h^T, as one product into this head's rows of the weights
+            gemm_view(View { data: &y[hh * qd..], stride: w }, qd, 1.0, View { data: &k[hh * qd..], stride: qdim }, Right::Rows, tk, out);
             // position scores: query i, key j sees relative position row n = t - 1 - i + j; with P_h transposed
             // (pd x np) each query adds pd contiguous runs
             for n in 0..np {
@@ -483,7 +476,7 @@ impl AttnWeights {
                 }
                 crate::kernels::softmax(row);
             }
-            [qh, kh, pt].into_iter().for_each(give);
+            give(pt);
         });
         [y, k, p].into_iter().for_each(give);
         out
@@ -506,7 +499,7 @@ const RB: usize = 64;
 /// 64 (then 16) held in registers across all taps (the same sums, in the same order, as one axpy per tap; several
 /// blocks of 16 so the adds are not one dependent chain).
 #[inline(always)]
-fn taps<'a>(out: &mut [f32], init: &[f32], taps: impl Iterator<Item = (&'a [f32], &'a [f32])> + Clone) {
+pub(crate) fn taps<'a>(out: &mut [f32], init: &[f32], taps: impl Iterator<Item = (&'a [f32], &'a [f32])> + Clone) {
     #[inline(always)]
     fn block<'a, const B: usize>(out: &mut [f32], init: &[f32], c0: usize, taps: impl Iterator<Item = (&'a [f32], &'a [f32])>) {
         let mut acc: [f32; B] = init[c0..c0 + B].try_into().unwrap();
@@ -555,15 +548,8 @@ fn weighted(wts: &[f32], heads: usize, t: usize, tk: usize, v: &[f32], d: usize)
     let mut out = zeros(t * heads * d);
     // heads: one task each
     let per_head = crate::par::map(heads, heads * t * tk * d, |hh| {
-        // values of this head, transposed (d x tk): the right-hand matrix of W_h (t x tk) V_h
-        let mut vt = zeros(d * tk);
-        for j in 0..tk {
-            for c in 0..d {
-                vt[c * tk + j] = v[j * vd + hh * d + c];
-            }
-        }
-        let o = gemm(&wts[hh * t * tk..(hh + 1) * t * tk], t, &Packed::from_rows(&vt, d, tk), None);
-        give(vt);
+        let mut o = any(t * d); // written whole
+        gemm_view(View { data: &wts[hh * t * tk..(hh + 1) * t * tk], stride: tk }, tk, 1.0, View { data: &v[hh * d..], stride: vd }, Right::Cols, d, &mut o);
         o
     });
     for (hh, o) in per_head.iter().enumerate() {

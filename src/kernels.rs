@@ -63,11 +63,27 @@ impl Packed {
     /// From b (n x k): row j holds the weights of output column j (PyTorch Linear layout).
     #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
     pub fn from_rows(b: &[f32], n: usize, k: usize) -> Packed {
+        Self::from_view(View { data: b, stride: k }, Right::Rows, n, k)
+    }
+
+    #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
+    fn from_view(b: View, right: Right, n: usize, k: usize) -> Packed {
         let mut data = vec![0.0; n.div_ceil(NR) * k * NR];
-        for j in 0..n {
-            let (panel, l) = (j / NR, j % NR);
-            for (p, v) in b[j * k..(j + 1) * k].iter().enumerate() {
-                data[(panel * k + p) * NR + l] = *v;
+        match right {
+            Right::Rows => {
+                for j in 0..n {
+                    let (panel, l) = (j / NR, j % NR);
+                    for (p, v) in b.data[j * b.stride..j * b.stride + k].iter().enumerate() {
+                        data[(panel * k + p) * NR + l] = *v;
+                    }
+                }
+            }
+            Right::Cols => {
+                for p in 0..k {
+                    for (panel, v) in b.data[p * b.stride..p * b.stride + n].chunks(NR).enumerate() {
+                        data[(panel * k + p) * NR..][..v.len()].copy_from_slice(v);
+                    }
+                }
             }
         }
         Packed { n, k, data }
@@ -101,7 +117,47 @@ fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
 
 #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
 fn gemm_rows(a: &[f32], b: &Packed, bias: Option<&[f32]>, out: &mut [f32]) {
-    accelerate::gemm_rows(a, &b.data, b.n, b.k, bias, out);
+    let (n, k) = (b.n, b.k);
+    accelerate::gemm(a.len() / k, n, k, 1.0, View { data: a, stride: k }, View { data: &b.data, stride: k }, Right::Rows, bias, out);
+}
+
+/// A matrix that lies in rows `stride` apart; `data` starts at its first value.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    pub data: &'a [f32],
+    pub stride: usize,
+}
+
+/// How `gemm_view` reads its right-hand matrix.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Right {
+    /// n rows of k: a b^T
+    Rows,
+    /// k rows of n: a b
+    Cols,
+}
+
+/// out (m x n, written whole; m = out.len() / n) = `scale` a (m x k) times b, for matrices of one pass (attention)
+/// inside wider ones: Accelerate reads them where they are, the panel kernel packs `b`.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_view(a: View, k: usize, scale: f32, b: View, right: Right, n: usize, out: &mut [f32]) {
+    assert!(k > 0 && n > 0 && out.len() % n == 0);
+    let m = out.len() / n;
+    #[cfg(all(feature = "accelerate", target_vendor = "apple"))]
+    accelerate::gemm(m, n, k, scale, a, b, right, None, out);
+    #[cfg(not(all(feature = "accelerate", target_vendor = "apple")))]
+    {
+        let packed = Packed::from_view(b, right, n, k);
+        if a.stride == k && scale == 1.0 {
+            return gemm_into(a.data, m, &packed, None, out);
+        }
+        let mut rows = crate::pool::any(m * k); // every value is written
+        for (r, row) in rows.chunks_exact_mut(k).enumerate() {
+            row.iter_mut().zip(&a.data[r * a.stride..r * a.stride + k]).for_each(|(o, v)| *o = scale * v);
+        }
+        gemm_into(&rows, m, &packed, None, out);
+        crate::pool::give(rows);
+    }
 }
 
 /// Weights as panels of NR output columns, k-major inside a panel (see `Packed`).
@@ -564,8 +620,8 @@ pub fn tanh(x: f32) -> f32 {
 // rows, so one 16-byte load is [row 2r: k..k+8 | row 2r+1: k..k+8]. A kernel call computes 2 x 2 output blocks for 1 to
 // 4 row pairs x the 4 output pairs of a panel; int32 sums are scaled into f32 at every group end.
 //
-// The `sdot` path (dotprod without i8mm) has its own panel layout instead (`lay4`, chosen at load): for every 4 k, two
-// 16-byte vectors of 4 outputs x those 4 k ([o0: k..k+4 | o1 | o2 | o3], then o4..o7) - the operand of `sdot` by
+// The `sdot` path (dotprod without i8mm, and every Apple CPU with dotprod: as many multiply-adds a cycle there as with
+// `smmla`) has its own panel layout instead (`Lay::Dot4`, chosen at load): for every 4 k, two 16-byte vectors of 4 outputs x those 4 k ([o0: k..k+4 | o1 | o2 | o3], then o4..o7) - the operand of `sdot` by
 // element, which multiplies them by 4 k of one activation row (a lane) into the 4 outputs' sums. int4: one vector per
 // 4 outputs and 8 k, low nibbles the 4 k at k, high nibbles those at k + 4. Activations: plain int8 rows (`pack_rows`).
 //
@@ -4716,7 +4772,7 @@ mod tests {
         }
     }
 
-    /// `gemm` / `gemm_into` against the f64 product, for the shape classes a pass uses: one row (decoding), fewer rows
+    /// `gemm`, `gemm_into` and `gemm_view` (both ways to read b, from inside wider rows) against the f64 product, for the shape classes a pass uses: one row (decoding), fewer rows
     /// than a micro-tile, columns not a multiple of the panel width, k from 1 up (attention's head dims, VAD's taps).
     #[test]
     fn gemm_matches_the_reference() {
@@ -4731,6 +4787,25 @@ mod tests {
                 let mut into = vec![f32::NAN; m * n]; // written whole
                 gemm_into(&a, m, &packed, b, &mut into);
                 assert!(got == into, "m{m} n{n} k{k}");
+                if b.is_none() {
+                    // the same matrices inside wider rows; what is around them must not be read
+                    let wide = |rows: usize, cols: usize, stride: usize, at: &dyn Fn(usize, usize) -> f32| -> Vec<f32> {
+                        let mut v = vec![f32::NAN; (rows - 1) * stride + cols];
+                        (0..rows).for_each(|r| (0..cols).for_each(|c| v[r * stride + c] = at(r, c)));
+                        v
+                    };
+                    for (sa, sb, scale) in [(k, 0, 1.0), (k + 3, 5, 0.5)] {
+                        let va = wide(m, k, sa, &|i, p| a[i * k + p]);
+                        let (rows, cols) = (wide(n, k, k + sb, &|j, p| w[j * k + p]), wide(k, n, n + sb, &|p, j| w[j * k + p]));
+                        for (right, data, stride) in [(Right::Rows, &rows, k + sb), (Right::Cols, &cols, n + sb)] {
+                            let mut out = vec![f32::NAN; m * n];
+                            gemm_view(View { data: &va, stride: sa }, k, scale, View { data, stride }, right, n, &mut out);
+                            for (i, (o, g)) in out.iter().zip(&got).enumerate() {
+                                assert!((o - scale * g).abs() <= 1e-6 * k as f32 + 1e-6, "{right:?} m{m} n{n} k{k} [{i}]: {o} vs {scale} x {g}");
+                            }
+                        }
+                    }
+                }
                 for i in 0..m {
                     for j in 0..n {
                         let want = (0..k).map(|p| a[i * k + p] as f64 * w[j * k + p] as f64).sum::<f64>() + b.map_or(0.0, |b| b[j] as f64);
