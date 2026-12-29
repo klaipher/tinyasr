@@ -13,7 +13,9 @@ use crate::compat::F32Ext;
 const NR: usize = 16; // output columns per panel
 #[cfg(all(target_arch = "arm", any(target_os = "android", target_os = "linux")))]
 const MR: usize = 2; // output rows per micro-kernel call (16 q registers: 2x16 = 8 accumulators)
-#[cfg(not(all(target_arch = "arm", any(target_os = "android", target_os = "linux"))))]
+#[cfg(target_arch = "aarch64")]
+const MR: usize = 5; // output rows per micro-kernel call (5 x 4 sums + 5 rows of `a` + 4 of the panel: 29 of 32 q registers)
+#[cfg(not(any(target_arch = "aarch64", all(target_arch = "arm", any(target_os = "android", target_os = "linux")))))]
 const MR: usize = 6; // output rows per micro-kernel call
 const MB: usize = 64; // rows per cache block
 /// Rows up to which x86-64 multiplies integer weights widened in registers (more: widened once per cache block).
@@ -168,6 +170,21 @@ fn blocked(a: &[f32], b: &(impl Panels + Sync), bias: Option<&[f32]>, out: &mut 
 #[inline(always)]
 fn rows(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [f32], stride: usize, cols: usize) {
     let m = a.len() / k;
+    // whole panels: straight from the registers into `out`
+    #[cfg(target_arch = "aarch64")]
+    if cols == NR {
+        for (i, a) in a.chunks(MR * k).enumerate() {
+            let out = &mut out[i * MR * stride..];
+            match a.len() / k {
+                5 => kernel_store::<5>(a, k, panel, init, out, stride),
+                4 => kernel_store::<4>(a, k, panel, init, out, stride),
+                3 => kernel_store::<3>(a, k, panel, init, out, stride),
+                2 => kernel_store::<2>(a, k, panel, init, out, stride),
+                _ => kernel_store::<1>(a, k, panel, init, out, stride),
+            }
+        }
+        return;
+    }
     let mut tile = [[0f32; NR]; MR];
     let mut i = 0;
     while i < m {
@@ -288,21 +305,22 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
     }
 }
 
-/// NEON version: R x 16 accumulators in q registers, fused multiply-add (fmla by element).
+/// The sums of `kernel` on NEON: R x 16 accumulators in q registers, fused multiply-add (fmla by element).
 #[cfg(target_arch = "aarch64")]
 #[inline(always)]
 #[allow(unsafe_code)]
-fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
-    use core::arch::aarch64::{float32x4_t, vdupq_n_f32, vfmaq_f32, vfmaq_laneq_f32, vld1q_f32, vst1q_f32};
+fn kernel_acc<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR]) -> [[core::arch::aarch64::float32x4_t; 4]; R] {
+    use core::arch::aarch64::{float32x4_t, vdupq_n_f32, vfmaq_f32, vfmaq_laneq_f32, vld1q_f32};
     const { assert!(NR == 16) };
     assert!(a.len() >= R * k && panel.len() >= k * NR);
-    // SAFETY: NEON is mandatory on aarch64; every load/store stays inside the slices checked above
+    // SAFETY: NEON is mandatory on aarch64; every load stays inside the slices checked above
     // (row r reads a[r*k + p], p < k; panel reads panel[p*16 .. p*16+16], p < k).
     unsafe {
         let ip = init.as_ptr();
         let start: [float32x4_t; 4] = [vld1q_f32(ip), vld1q_f32(ip.add(4)), vld1q_f32(ip.add(8)), vld1q_f32(ip.add(12))];
         let mut acc = [start; R];
         let (ap, bp) = (a.as_ptr(), panel.as_ptr());
+        let a_ptrs: [*const f32; R] = core::array::from_fn(|r| ap.add(r * k));
         // 4 k at a time: one load of each row's 4 values, used by lane (the same multiply-adds in the same order)
         macro_rules! step {
             ($l:literal, $p:expr, $av:expr) => {
@@ -319,7 +337,7 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
         let k4 = k / 4 * 4;
         let mut p = 0;
         while p < k4 {
-            let av: [float32x4_t; R] = core::array::from_fn(|r| vld1q_f32(ap.add(r * k + p)));
+            let av: [float32x4_t; R] = core::array::from_fn(|r| vld1q_f32(a_ptrs[r].add(p)));
             step!(0, p, av);
             step!(1, p + 1, av);
             step!(2, p + 2, av);
@@ -330,17 +348,50 @@ fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], 
             let b = bp.add(p * NR);
             let (b0, b1, b2, b3) = (vld1q_f32(b), vld1q_f32(b.add(4)), vld1q_f32(b.add(8)), vld1q_f32(b.add(12)));
             for (r, acc) in acc.iter_mut().enumerate() {
-                let x = vdupq_n_f32(*ap.add(r * k + p));
+                let x = vdupq_n_f32(*a_ptrs[r].add(p));
                 acc[0] = vfmaq_f32(acc[0], b0, x);
                 acc[1] = vfmaq_f32(acc[1], b1, x);
                 acc[2] = vfmaq_f32(acc[2], b2, x);
                 acc[3] = vfmaq_f32(acc[3], b3, x);
             }
         }
+        acc
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(unsafe_code)]
+fn kernel<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [[f32; NR]; R]) {
+    use core::arch::aarch64::vst1q_f32;
+    let acc = kernel_acc::<R>(a, k, panel, init);
+    // SAFETY: out has R rows of NR=16 floats.
+    unsafe {
         for (o, acc) in out.iter_mut().zip(&acc) {
             for (j, v) in acc.iter().enumerate() {
                 vst1q_f32(o.as_mut_ptr().add(4 * j), *v);
             }
+        }
+    }
+}
+
+/// `kernel` straight into `out`, row r at r * stride.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(unsafe_code)]
+fn kernel_store<const R: usize>(a: &[f32], k: usize, panel: &[f32], init: &[f32; NR], out: &mut [f32], stride: usize) {
+    use core::arch::aarch64::vst1q_f32;
+    assert!(out.len() >= (R - 1) * stride + NR);
+    let acc = kernel_acc::<R>(a, k, panel, init);
+    // SAFETY: out has at least (R - 1) * stride + NR floats (asserted).
+    unsafe {
+        let op = out.as_mut_ptr();
+        for (r, acc) in acc.iter().enumerate() {
+            let row = op.add(r * stride);
+            vst1q_f32(row, acc[0]);
+            vst1q_f32(row.add(4), acc[1]);
+            vst1q_f32(row.add(8), acc[2]);
+            vst1q_f32(row.add(12), acc[3]);
         }
     }
 }
