@@ -15,6 +15,8 @@ use crate::onnx::Graph;
 pub const CHUNK: usize = 512;
 const CTX: usize = 64;
 const H: usize = 128;
+/// Chunks `next_probs` takes at once (8 s).
+const BLOCK: usize = 256;
 
 struct Conv {
     w: Packed, // out x (in * 3), [in channel][tap]
@@ -153,11 +155,27 @@ impl Vad {
     /// Speech probabilities of every whole 512-sample chunk of `a`, as `chunk` gives them one by one from a fresh
     /// state, to the bit: everything before the LSTM cell depends only on the audio (the 64 samples of context are the
     /// previous chunk's), so it runs for all chunks at once as a few large products; only the cell's recurrence runs
-    /// chunk by chunk. A whole-file pass's VAD in about a third of the time.
+    /// chunk by chunk (with Accelerate to rounding, not to the bit: it rounds a row by the size of its batch). A
+    /// whole-file pass's VAD in about a third of the time.
     pub fn probs(&self, a: &[f32]) -> Vec<f32> {
+        self.next_probs(&mut VadState::new(), a)
+    }
+
+    /// `probs`, going on from the stream's state `st` and leaving it as `chunk` would after the last whole chunk: a
+    /// recording heard a stretch at a time. `BLOCK` chunks at once, so what it needs of memory does not grow with `a`.
+    pub fn next_probs(&self, st: &mut VadState, a: &[f32]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(a.len() / CHUNK);
+        for a in a.chunks(BLOCK * CHUNK) {
+            self.block_probs(st, &a[..a.len() / CHUNK * CHUNK], &mut out);
+        }
+        out
+    }
+
+    /// At most `BLOCK` whole chunks for `next_probs`.
+    fn block_probs(&self, st: &mut VadState, a: &[f32], out: &mut Vec<f32>) {
         let nc = a.len() / CHUNK;
         if nc == 0 {
-            return Vec::new();
+            return;
         }
         const T: usize = 4; // STFT frames per chunk: (64 + 512 + 64 - 256) / 128 + 1
         // every chunk's STFT frames: context + chunk, reflect-padded by 64 on the right
@@ -165,7 +183,7 @@ impl Vad {
         let mut buf = [0.0f32; CTX + CHUNK + 64];
         for k in 0..nc {
             if k == 0 {
-                buf[..CTX].iter_mut().for_each(|v| *v = 0.0);
+                buf[..CTX].copy_from_slice(&st.ctx);
             } else {
                 buf[..CTX].copy_from_slice(&a[k * CHUNK - CTX..k * CHUNK]);
             }
@@ -178,6 +196,7 @@ impl Vad {
                 frames[(k * T + i) * 256..(k * T + i + 1) * 256].copy_from_slice(&buf[i * 128..i * 128 + 256]);
             }
         }
+        st.ctx.copy_from_slice(&a[nc * CHUNK - CTX..]);
         let spec = gemm(&frames, nc * T, &self.basis, None);
         drop(frames);
         let mut h: Vec<f32> = spec.chunks_exact(258).flat_map(|r| (0..129).map(move |k| (r[k] * r[k] + r[129 + k] * r[129 + k]).sqrt())).collect();
@@ -201,10 +220,9 @@ impl Vad {
         }
         // one frame of 128 per chunk: the cell's input product for all chunks, then the recurrence
         let gi = gemm(&h, nc, &self.w_ih, Some(&self.b));
-        let (mut hs, mut cs) = (vec![0.0; H], vec![0.0; H]);
-        let mut out = Vec::with_capacity(nc);
+        let (hs, cs) = (&mut st.h, &mut st.c);
         for k in 0..nc {
-            let gh = gemm(&hs, 1, &self.w_hh, None);
+            let gh = gemm(hs, 1, &self.w_hh, None);
             let g0 = &gi[k * 4 * H..(k + 1) * 4 * H];
             for j in 0..H {
                 let g = |q: usize| g0[q * H + j] + gh[q * H + j];
@@ -215,7 +233,6 @@ impl Vad {
             let z: f32 = hs.iter().zip(&self.out_w).map(|(h, w)| h.max(0.0) * w).sum::<f32>() + self.out_b;
             out.push(sigmoid(z));
         }
-        out
     }
 }
 
@@ -271,7 +288,8 @@ mod tests {
         a
     }
 
-    /// The batched pass gives every chunk the probability `chunk` gives it from a fresh state, bit for bit.
+    /// The batched pass gives every chunk the probability `chunk` gives it from a fresh state, bit for bit (with
+    /// Accelerate to rounding), over more than one block and heard in stretches too.
     #[test]
     fn batched_probs_equal_chunked() {
         let Some(path) = std::env::var_os("TINYASR_TEST_VAD") else {
@@ -283,11 +301,27 @@ mod tests {
         let mut st = VadState::new();
         let one: Vec<f32> = (0..a.len() / CHUNK).map(|k| vad.chunk(&mut st, &a[k * CHUNK..(k + 1) * CHUNK])).collect();
         assert_eq!(batched.len(), one.len());
+        // cblas_sgemm picks its kernel, and with it the order of the sums, by the number of rows: 1 row against 4096
+        // differ in the last bits, which the recurrence then carries on
+        let same = |x: f32, y: f32| x.to_bits() == y.to_bits() || (cfg!(all(feature = "accelerate", target_vendor = "apple")) && (x - y).abs() < 2e-5);
         let (lo, hi) = one.iter().fold((f32::MAX, f32::MIN), |(l, h), &p| (l.min(p), h.max(p)));
         assert!(hi > 0.9 && lo < 0.1, "the audio swings both ways: {lo}..{hi}");
         for (k, (x, y)) in batched.iter().zip(&one).enumerate() {
-            assert_eq!(x.to_bits(), y.to_bits(), "chunk {k}: {x} vs {y}");
+            assert!(same(*x, *y), "chunk {k}: {x} vs {y}");
         }
         assert!(vad.probs(&a[..CHUNK - 1]).is_empty());
+        assert!(a.len() > BLOCK * CHUNK, "more than one block");
+        // in stretches of any length (what is left of a chunk is the caller's to hand in again)
+        let (mut st, mut parts, mut at, mut len) = (VadState::new(), Vec::new(), 0, 1);
+        while at + CHUNK <= a.len() {
+            let p = vad.next_probs(&mut st, &a[at..(at + len).min(a.len())]);
+            at += p.len() * CHUNK;
+            parts.extend(p);
+            len = len * 3 + 7;
+        }
+        assert_eq!(parts.len(), one.len());
+        for (k, (x, y)) in parts.iter().zip(&one).enumerate() {
+            assert!(same(*x, *y), "in stretches, chunk {k}: {x} vs {y}");
+        }
     }
 }
