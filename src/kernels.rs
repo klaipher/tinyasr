@@ -567,9 +567,11 @@ pub fn path() -> Path {
                 Ok("scalar") => return Path::Scalar,
                 Ok("neon") => return Path::Neon,
                 Ok("dot") if dot => return Path::Dot,
+                Ok("i8mm") if mmla && dot => return Path::Mmla,
                 _ => {}
             }
-            if mmla && dot {
+            // On Apple Silicon, sdot matches smmla's peak int8 MACs/cycle without row-pair interleaving or m=1 waste.
+            if mmla && dot && !cfg!(target_vendor = "apple") {
                 Path::Mmla
             } else if dot {
                 Path::Dot
@@ -588,7 +590,7 @@ pub fn path() -> Path {
             return [Path::F32, Path::Scalar, Path::Neon, Path::Dot, Path::Mmla, Path::Wasm, Path::X86][v as usize - 1];
         }
         let (mmla, dot) = cpu_features();
-        let p = if mmla && dot {
+        let p = if mmla && dot && !cfg!(target_vendor = "apple") {
             Path::Mmla
         } else if dot {
             Path::Dot
@@ -852,13 +854,9 @@ impl Quant {
         let (n, k, g) = (self.n, self.k, self.group);
         let pairs = m.div_ceil(2);
         let np = n.div_ceil(8);
-        let zero = vec![0f32; if bias.is_some() { 0 } else { np * 8 }];
-        let bias = bias.unwrap_or(&zero);
-        // Arm's matrix unit (`sme`): the whole product on this thread, the same bits as the i8mm kernel
-        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
-        if path == Path::Mmla && sme::gemm(self, a, m, bias, wide, &mut out) {
-            return out;
-        }
+        static ZERO_BIAS: [f32; 4096] = [0.0; 4096];
+        let zero = if bias.is_some() || np * 8 <= ZERO_BIAS.len() { Vec::new() } else { crate::pool::zeros(np * 8) };
+        let bias = bias.unwrap_or(if zero.is_empty() { &ZERO_BIAS[..np * 8] } else { &zero });
         let work = m * n * k;
         const MBP: usize = 16; // row pairs per cache block (32 rows: 16 KiB of activations at k = 512)
         let mbp = crate::par::block_rows(2 * pairs, 2 * MBP) / 2;
@@ -883,6 +881,11 @@ impl Quant {
                     out[r * n + j0..r * n + j0 + c].copy_from_slice(&o[r * w..r * w + c]);
                 }
             }
+            crate::pool::give_i8(act.q);
+            crate::pool::give(act.s);
+            if !zero.is_empty() {
+                crate::pool::give(zero);
+            }
             return out;
         }
         // blocks of row pairs are independent: one task each, which quantizes its own rows
@@ -891,7 +894,12 @@ impl Quant {
             let rows = out.len() / n;
             let act = if wide { pack_act16(&a[r0 / 2 * k..(r0 + rows) / 2 * k], rows / 2, k, g) } else { pack_act(&a[r0 * k..(r0 + rows) * k], rows, k, g) };
             self.block(path, &act, p0, (p0 + mbp).min(pairs), m, 0, np, bias, out, r0, 0, n);
+            crate::pool::give_i8(act.q);
+            crate::pool::give(act.s);
         });
+        if !zero.is_empty() {
+            crate::pool::give(zero);
+        }
         out
     }
 
@@ -977,11 +985,46 @@ impl Quant {
     /// Row pairs p0..p1 x output panels jp0..jp1 into `out` (row r, column j at (r - r0) * stride + j - c0). `act`
     /// holds the rows from pair p0 on; `m`: all rows of the product.
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn block(&self, path: Path, act: &Act, p0: usize, p1: usize, m: usize, jp0: usize, jp1: usize, bias: &[f32], out: &mut [f32], r0: usize, c0: usize, stride: usize) {
         let (n, k, g) = (self.n, self.k, self.group);
         let ng = k / g;
         let pb = self.panel_bytes();
-        for jp in jp0..jp1 {
+        let mut jp = jp0;
+        #[cfg(target_arch = "aarch64")]
+        #[allow(unsafe_code)]
+        if path == Path::Mmla && (p1 - p0 == 1 || p1 - p0 == 2) && (2 * p1) <= m && g % 16 == 0 && k % g == 0 {
+            let pairs = p1 - p0;
+                        assert!(act.q.len() >= pairs * 2 * k && act.s.len() >= pairs * ng * 4);
+            while jp + 2 <= jp1 && (jp + 2) * 8 <= n {
+                let j0 = jp * 8;
+                let w0 = &self.w[jp * pb..(jp + 1) * pb];
+                let w1 = &self.w[(jp + 1) * pb..(jp + 2) * pb];
+                let sw0 = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
+                let sw1 = &self.s[(jp + 1) * ng * 8..(jp + 2) * ng * 8];
+                let o0 = (2 * p0 - r0) * stride + j0 - c0;
+                assert!(o0 + (2 * pairs - 1) * stride + 16 <= out.len());
+                assert!(w0.len() >= k * if self.int4 { 4 } else { 8 } && w1.len() >= k * if self.int4 { 4 } else { 8 });
+                assert!(sw0.len() >= ng * 8 && sw1.len() >= ng * 8);
+                // SAFETY: all slices and bounds are asserted above; i8mm is enabled on Path::Mmla.
+                unsafe {
+                    let op = out[o0..].as_mut_ptr();
+                    let bp = bias[j0..].as_ptr();
+                    for pp in 0..pairs {
+                        let qa = act.q.as_ptr().add(pp * 2 * k);
+                        let sa = act.s.as_ptr().add(pp * ng * 4);
+                        let opp = op.add(2 * pp * stride);
+                        if self.int4 {
+                            neon::panel_mm2::<true>(qa, sa, w0.as_ptr(), w1.as_ptr(), sw0.as_ptr(), sw1.as_ptr(), ng, g, bp, opp, stride);
+                        } else {
+                            neon::panel_mm2::<false>(qa, sa, w0.as_ptr(), w1.as_ptr(), sw0.as_ptr(), sw1.as_ptr(), ng, g, bp, opp, stride);
+                        }
+                    }
+                }
+                jp += 2;
+            }
+        }
+        while jp < jp1 {
             let w = &self.w[jp * pb..(jp + 1) * pb];
             let sw = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
             let j0 = jp * 8;
@@ -995,7 +1038,15 @@ impl Quant {
                 let direct = rows == 2 * pairs && cols == 8;
                 let mut b8 = [0f32; 8];
                 b8[..cols].copy_from_slice(&bias[j0..j0 + cols]);
-                let mut part = if direct { Vec::new() } else { vec![0f32; pairs * 16] };
+                let mut part_stk = [0f32; 256];
+                let mut part_vec = if direct || pairs * 16 <= part_stk.len() { Vec::new() } else { vec![0f32; pairs * 16] };
+                let part: &mut [f32] = if direct {
+                    &mut []
+                } else if part_vec.is_empty() {
+                    &mut part_stk[..pairs * 16]
+                } else {
+                    &mut part_vec
+                };
                 let o0 = (2 * p0 - r0) * stride + j0 - c0;
                 let (op, st) = if direct { (out[o0..].as_mut_ptr(), stride) } else { (part.as_mut_ptr(), 8) };
                 assert!(!direct || pairs == 0 || o0 + (rows - 1) * stride + 8 <= out.len());
@@ -1014,6 +1065,7 @@ impl Quant {
                 for (r, p) in part.chunks_exact(8).take(rows).enumerate() {
                     out[o0 + r * stride..o0 + r * stride + cols].copy_from_slice(&p[..cols]);
                 }
+                jp += 1;
                 continue;
             }
             let mut p = p0;
@@ -1067,18 +1119,29 @@ impl Quant {
                 }
                 p += rp;
             }
+            jp += 1;
         }
     }
 }
 
 impl Quant {
     /// `gemm` for the `sdot` layout: blocks of rows (or, few rows, groups of output panels), one task each.
+    #[inline(never)]
     fn gemm4(&self, a: &[f32], m: usize, bias: Option<&[f32]>, wide: bool) -> Vec<f32> {
         let (n, k, g) = (self.n, self.k, self.group);
         let np = n.div_ceil(8);
-        let zero = vec![0f32; if bias.is_some() { 0 } else { np * 8 }];
-        let bias = bias.unwrap_or(&zero);
+        static ZERO_BIAS: [f32; 4096] = [0.0; 4096];
+        let zero = if bias.is_some() || np * 8 <= ZERO_BIAS.len() { Vec::new() } else { crate::pool::zeros(np * 8) };
+        let bias = bias.unwrap_or(if zero.is_empty() { &ZERO_BIAS[..np * 8] } else { &zero });
         let mut out = crate::pool::any(m * n); // every value is written
+        // Arm's matrix unit (`sme`): the whole product on this thread, the same bits
+        #[cfg(all(target_arch = "aarch64", target_vendor = "apple"))]
+        if sme::gemm(self, a, m, bias, wide, &mut out) {
+            if !zero.is_empty() {
+                crate::pool::give(zero);
+            }
+            return out;
+        }
         let work = m * n * k;
         let mb = crate::par::block_rows(m, 32);
         let threads = crate::par::threads();
@@ -1100,24 +1163,62 @@ impl Quant {
                     out[r * n + j0..r * n + j0 + c].copy_from_slice(&o[r * w..r * w + c]);
                 }
             }
+            crate::pool::give_i8(q);
+            crate::pool::give(sa);
+            if !zero.is_empty() {
+                crate::pool::give(zero);
+            }
             return out;
         }
         crate::par::chunks_mut(&mut out, mb * n, work, |blk, out| {
             let (r0, rows) = (blk * mb, out.len() / n);
             let (q, sa) = if wide { pack_rows16(&a[r0 / 2 * k..(r0 + rows) / 2 * k], rows / 2, k, g) } else { pack_rows(&a[r0 * k..(r0 + rows) * k], rows, k, g) };
             self.block4(&q, &sa, rows, 0, np, bias, out, 0, n);
+            crate::pool::give_i8(q);
+            crate::pool::give(sa);
         });
+        if !zero.is_empty() {
+            crate::pool::give(zero);
+        }
         out
     }
 
     /// `rows` activation rows (`q`, `sa`) x output panels jp0..jp1 into `out` (row r, column j at r * stride + j - c0).
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn block4(&self, q: &[i8], sa: &[f32], rows: usize, jp0: usize, jp1: usize, bias: &[f32], out: &mut [f32], c0: usize, stride: usize) {
         let (n, k, g) = (self.n, self.k, self.group);
         let ng = k / g;
         let pb = self.panel_bytes();
         assert!(q.len() >= rows * k && sa.len() >= rows * ng && g % 16 == 0);
-        for jp in jp0..jp1 {
+        let mut jp = jp0;
+        #[cfg(target_arch = "aarch64")]
+        #[allow(unsafe_code)]
+        if self.lay == Lay::Dot4 && (rows == 1 || rows == 2) && k % g == 0 {
+            while jp + 2 <= jp1 && (jp + 2) * 8 <= n {
+                let w0 = &self.w[jp * pb..(jp + 1) * pb];
+                let w1 = &self.w[(jp + 1) * pb..(jp + 2) * pb];
+                let sw0 = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
+                let sw1 = &self.s[(jp + 1) * ng * 8..(jp + 2) * ng * 8];
+                let j0 = jp * 8;
+                assert!((rows - 1) * stride + j0 - c0 + 16 <= out.len());
+                assert!(w0.len() >= k * if self.int4 { 4 } else { 8 } && w1.len() >= k * if self.int4 { 4 } else { 8 });
+                assert!(sw0.len() >= ng * 8 && sw1.len() >= ng * 8);
+                // SAFETY: all slices and bounds are asserted above; the layout is built only where there is dotprod.
+                unsafe {
+                    let op = out[j0 - c0..].as_mut_ptr();
+                    let bp = bias[j0..].as_ptr();
+                    match (self.int4, rows) {
+                        (true, 1) => neon::dot4_2p::<1, true>(q.as_ptr(), sa.as_ptr(), w0.as_ptr(), w1.as_ptr(), sw0.as_ptr(), sw1.as_ptr(), k, ng, g, bp, op, stride),
+                        (true, _) => neon::dot4_2p::<2, true>(q.as_ptr(), sa.as_ptr(), w0.as_ptr(), w1.as_ptr(), sw0.as_ptr(), sw1.as_ptr(), k, ng, g, bp, op, stride),
+                        (false, 1) => neon::dot4_2p::<1, false>(q.as_ptr(), sa.as_ptr(), w0.as_ptr(), w1.as_ptr(), sw0.as_ptr(), sw1.as_ptr(), k, ng, g, bp, op, stride),
+                        (false, _) => neon::dot4_2p::<2, false>(q.as_ptr(), sa.as_ptr(), w0.as_ptr(), w1.as_ptr(), sw0.as_ptr(), sw1.as_ptr(), k, ng, g, bp, op, stride),
+                    }
+                }
+                jp += 2;
+            }
+        }
+        while jp < jp1 {
             let w = &self.w[jp * pb..(jp + 1) * pb];
             let sw = &self.s[jp * ng * 8..(jp + 1) * ng * 8];
             let j0 = jp * 8;
@@ -1128,7 +1229,15 @@ impl Quant {
                 // a whole panel: every row's 8 sums + bias straight into `out`; the last, narrower one through `part`
                 let mut b8 = [0f32; 8];
                 b8[..cols].copy_from_slice(&bias[j0..j0 + cols]);
-                let mut part = if cols < 8 { vec![0f32; rows * 8] } else { Vec::new() };
+                let mut part_stk = [0f32; 256];
+                let mut part_vec = if cols == 8 || rows * 8 <= part_stk.len() { Vec::new() } else { vec![0f32; rows * 8] };
+                let part: &mut [f32] = if cols == 8 {
+                    &mut []
+                } else if part_vec.is_empty() {
+                    &mut part_stk[..rows * 8]
+                } else {
+                    &mut part_vec
+                };
                 let (op, st) = if cols < 8 { (part.as_mut_ptr(), 8) } else { (out[j0 - c0..].as_mut_ptr(), stride) };
                 assert!(cols < 8 || rows == 0 || (rows - 1) * stride + j0 - c0 + 8 <= out.len());
                 assert!(w.len() >= k * if self.int4 { 4 } else { 8 } && sw.len() >= ng * 8 && k % g == 0);
@@ -1164,6 +1273,7 @@ impl Quant {
                     r += rr;
                 }
             }
+            jp += 1;
         }
     }
 }
@@ -1198,25 +1308,46 @@ fn tile4(rr: usize, int4: bool, a: &[i8], sa: &[f32], w: &[u8], sw: &[f32], k: u
 fn pack_act(a: &[f32], m: usize, k: usize, g: usize) -> Act {
     let pairs = m.div_ceil(2);
     let ng = k / g;
-    let mut q = vec![0i8; pairs * 2 * k];
-    let mut s = vec![0f32; pairs * ng * 4];
-    for r in 0..m {
-        let (p, h) = (r / 2, r % 2);
+    let mut q = if m % 2 == 0 { crate::pool::any_i8(pairs * 2 * k) } else { crate::pool::zeros_i8(pairs * 2 * k) };
+    let mut s = if m % 2 == 0 { crate::pool::any(pairs * ng * 4) } else { crate::pool::zeros(pairs * ng * 4) };
+    for p in 0..pairs {
+        let r0 = 2 * p;
         let dst = &mut q[p * 2 * k..(p + 1) * 2 * k];
-        for c in 0..ng {
-            let x = &a[r * k + c * g..r * k + (c + 1) * g];
-            let max = absmax(x);
-            let inv = if max > 0.0 { 127.0 / max } else { 0.0 };
-            for st in 0..g / 8 {
-                let kk = c * g + st * 8;
-                let o = (kk / 8) * 16 + h * 8;
-                quant8(&x[st * 8..st * 8 + 8], inv, &mut dst[o..o + 8]);
-            }
-            let sv = &mut s[(p * ng + c) * 4..(p * ng + c + 1) * 4];
-            for (l, &(ri, _)) in MMLA_LANES.iter().enumerate() {
-                if ri == h {
-                    sv[l] = max / 127.0;
+        if r0 + 1 < m {
+            let r1 = r0 + 1;
+            for c in 0..ng {
+                let x0 = &a[r0 * k + c * g..r0 * k + (c + 1) * g];
+                let x1 = &a[r1 * k + c * g..r1 * k + (c + 1) * g];
+                let max0 = absmax(x0);
+                let max1 = absmax(x1);
+                let inv0 = if max0 > 0.0 { 127.0 / max0 } else { 0.0 };
+                let inv1 = if max1 > 0.0 { 127.0 / max1 } else { 0.0 };
+                for st in 0..g / 8 {
+                    let o = (c * g / 8 + st) * 16;
+                    let (d0, d1) = dst[o..o + 16].split_at_mut(8);
+                    quant8(&x0[st * 8..st * 8 + 8], inv0, d0);
+                    quant8(&x1[st * 8..st * 8 + 8], inv1, d1);
                 }
+                let sv = &mut s[(p * ng + c) * 4..(p * ng + c + 1) * 4];
+                let (s0, s1) = (max0 / 127.0, max1 / 127.0);
+                sv[0] = s0;
+                sv[1] = s0;
+                sv[2] = s1;
+                sv[3] = s1;
+            }
+        } else {
+            for c in 0..ng {
+                let x = &a[r0 * k + c * g..r0 * k + (c + 1) * g];
+                let max = absmax(x);
+                let inv = if max > 0.0 { 127.0 / max } else { 0.0 };
+                for st in 0..g / 8 {
+                    let o = (c * g / 8 + st) * 16;
+                    quant8(&x[st * 8..st * 8 + 8], inv, &mut dst[o..o + 8]);
+                }
+                let sv = &mut s[(p * ng + c) * 4..(p * ng + c + 1) * 4];
+                let s0 = max / 127.0;
+                sv[0] = s0;
+                sv[1] = s0;
             }
         }
     }
@@ -1227,13 +1358,19 @@ fn pack_act(a: &[f32], m: usize, k: usize, g: usize) -> Act {
 /// activations, quantized exactly as `pack_act` does.
 fn pack_rows(a: &[f32], m: usize, k: usize, g: usize) -> (Vec<i8>, Vec<f32>) {
     let ng = k / g;
-    let mut q = vec![0i8; m * k];
-    let mut s = vec![0f32; m * ng];
+    let mut q = crate::pool::any_i8(m * k);
+    let mut s = crate::pool::any(m * ng);
     for r in 0..m {
         for c in 0..ng {
             let x = &a[r * k + c * g..r * k + (c + 1) * g];
             let max = absmax(x);
             let inv = if max > 0.0 { 127.0 / max } else { 0.0 };
+            #[cfg(target_arch = "aarch64")]
+            {
+                let dst = &mut q[r * k + c * g..r * k + (c + 1) * g];
+                quant_group_neon(x, inv, dst);
+            }
+            #[cfg(not(target_arch = "aarch64"))]
             for st in 0..g / 8 {
                 let o = r * k + c * g + st * 8;
                 quant8(&x[st * 8..st * 8 + 8], inv, &mut q[o..o + 8]);
@@ -1244,12 +1381,38 @@ fn pack_rows(a: &[f32], m: usize, k: usize, g: usize) -> (Vec<i8>, Vec<f32>) {
     (q, s)
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+#[allow(unsafe_code)]
+fn quant_group_neon(x: &[f32], inv: f32, out: &mut [i8]) {
+    use core::arch::aarch64::*;
+    assert!(x.len() == out.len() && x.len() % 16 == 0);
+    // SAFETY: NEON is mandatory on aarch64; slices have identical lengths divisible by 16 (asserted).
+    unsafe {
+        let v = vdupq_n_f32(inv);
+        let mut xp = x.as_ptr();
+        let mut op = out.as_mut_ptr();
+        let end = xp.add(x.len());
+        while xp < end {
+            let a0 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(xp), v));
+            let a1 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(xp.add(4)), v));
+            let a2 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(xp.add(8)), v));
+            let a3 = vcvtaq_s32_f32(vmulq_f32(vld1q_f32(xp.add(12)), v));
+            let h0 = vcombine_s16(vqmovn_s32(a0), vqmovn_s32(a1));
+            let h1 = vcombine_s16(vqmovn_s32(a2), vqmovn_s32(a3));
+            vst1q_s8(op, vcombine_s8(vqmovn_s16(h0), vqmovn_s16(h1)));
+            xp = xp.add(16);
+            op = op.add(16);
+        }
+    }
+}
+
 /// `pack_act` at 16-bit precision: row r of `a` becomes the pair (hi, lo) of int8 rows (`quant16`), their lane scales
 /// 255 s and s with s = max / 32512.
 fn pack_act16(a: &[f32], m: usize, k: usize, g: usize) -> Act {
     let ng = k / g;
-    let mut q = vec![0i8; m * 2 * k];
-    let mut s = vec![0f32; m * ng * 4];
+    let mut q = crate::pool::any_i8(m * 2 * k);
+    let mut s = crate::pool::any(m * ng * 4);
     for r in 0..m {
         let dst = &mut q[r * 2 * k..(r + 1) * 2 * k];
         for c in 0..ng {
@@ -1273,8 +1436,8 @@ fn pack_act16(a: &[f32], m: usize, k: usize, g: usize) -> Act {
 /// `pack_rows` at 16-bit precision: row r of `a` becomes rows 2r (hi) and 2r + 1 (lo), as `pack_act16`.
 fn pack_rows16(a: &[f32], m: usize, k: usize, g: usize) -> (Vec<i8>, Vec<f32>) {
     let ng = k / g;
-    let mut q = vec![0i8; 2 * m * k];
-    let mut s = vec![0f32; 2 * m * ng];
+    let mut q = crate::pool::any_i8(2 * m * k);
+    let mut s = crate::pool::any(2 * m * ng);
     for r in 0..m {
         let (hi, lo) = q[2 * r * k..(2 * r + 2) * k].split_at_mut(k);
         for c in 0..ng {
@@ -1329,23 +1492,52 @@ fn quant16(x: &[f32], inv: f32, hi: &mut [i8], lo: &mut [i8]) {
 
 #[inline(always)]
 fn absmax(x: &[f32]) -> f32 {
-    // 16 independent lanes so the reduction vectorizes (max is exact in any order); `v > m` skips NaN as `max` does,
-    // and is one instruction
-    let mut m = [0f32; 16];
-    let mut it = x.chunks_exact(16);
-    for c in &mut it {
-        for l in 0..16 {
-            let v = c[l].abs();
-            m[l] = if v > m[l] { v } else { m[l] };
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    // SAFETY: NEON is mandatory on aarch64; chunks_exact(16) and chunks_exact(8) guarantee valid slices.
+    unsafe {
+        use core::arch::aarch64::*;
+        let mut m0 = vdupq_n_f32(0.0);
+        let mut m1 = vdupq_n_f32(0.0);
+        let mut m2 = vdupq_n_f32(0.0);
+        let mut m3 = vdupq_n_f32(0.0);
+        let mut it = x.chunks_exact(16);
+        for c in &mut it {
+            let p = c.as_ptr();
+            m0 = vmaxnmq_f32(m0, vabsq_f32(vld1q_f32(p)));
+            m1 = vmaxnmq_f32(m1, vabsq_f32(vld1q_f32(p.add(4))));
+            m2 = vmaxnmq_f32(m2, vabsq_f32(vld1q_f32(p.add(8))));
+            m3 = vmaxnmq_f32(m3, vabsq_f32(vld1q_f32(p.add(12))));
         }
-    }
-    for c in it.remainder().chunks_exact(8) {
-        for l in 0..8 {
-            let v = c[l].abs();
-            m[l] = if v > m[l] { v } else { m[l] };
+        let rem = it.remainder();
+        if rem.len() >= 8 {
+            let p = rem.as_ptr();
+            m0 = vmaxnmq_f32(m0, vabsq_f32(vld1q_f32(p)));
+            m1 = vmaxnmq_f32(m1, vabsq_f32(vld1q_f32(p.add(4))));
         }
+        let m = vmaxnmq_f32(vmaxnmq_f32(m0, m1), vmaxnmq_f32(m2, m3));
+        return vmaxnmvq_f32(m);
     }
-    m.iter().fold(0f32, |a, &b| a.max(b))
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        // 16 independent lanes so the reduction vectorizes (max is exact in any order); `v > m` skips NaN as `max` does,
+        // and is one instruction
+        let mut m = [0f32; 16];
+        let mut it = x.chunks_exact(16);
+        for c in &mut it {
+            for l in 0..16 {
+                let v = c[l].abs();
+                m[l] = if v > m[l] { v } else { m[l] };
+            }
+        }
+        for c in it.remainder().chunks_exact(8) {
+            for l in 0..8 {
+                let v = c[l].abs();
+                m[l] = if v > m[l] { v } else { m[l] };
+            }
+        }
+        m.iter().fold(0f32, |a, &b| a.max(b))
+    }
 }
 
 /// 8 values times `inv`, rounded half away from zero, to int8.
@@ -1510,43 +1702,73 @@ mod neon {
     #[inline]
     #[target_feature(enable = "i8mm")]
     unsafe fn mmla_acc<const RP: usize, const INT4: bool>(a: *const i8, sa: *const f32, w: *const u8, sw: *const f32, k: usize, ng: usize, g: usize) -> [[float32x4_t; 4]; RP] {
-        // SAFETY: the caller guarantees RP row pairs of 2k activations and ng x 4 scales each, and a panel.
+        // SAFETY: the caller guarantees RP row pairs of 2k activations and ng x 4 scales each, and a panel, with g >= 16 and g % 16 == 0.
         unsafe {
             let mut accf = [[vdupq_n_f32(0.0); 4]; RP];
+            let steps = if INT4 { g / 16 } else { g / 8 };
+            if steps == 0 {
+                return accf;
+            }
+            let mask = vdupq_n_s8(0xf0u8 as i8);
+            let mut wp = w as *const i8;
+            let mut a_off = 0usize;
             for c in 0..ng {
                 let mut acc = [[vdupq_n_s32(0); 4]; RP];
-                let mut kk = c * g;
-                while kk < (c + 1) * g {
+                for _ in 0..steps {
                     if INT4 {
-                        let wp = w.add(kk * 4) as *const i8;
-                        let wv: [(int8x16_t, int8x16_t); 4] = core::array::from_fn(|p| unpack(vld1q_s8(wp.add(16 * p))));
+                        let w0 = vld1q_s8(wp);
+                        let w1 = vld1q_s8(wp.add(16));
+                        let w2 = vld1q_s8(wp.add(32));
+                        let w3 = vld1q_s8(wp.add(48));
+                        let l0 = vshlq_n_s8::<4>(w0);
+                        let l1 = vshlq_n_s8::<4>(w1);
+                        let l2 = vshlq_n_s8::<4>(w2);
+                        let l3 = vshlq_n_s8::<4>(w3);
+                        let h0 = vandq_s8(w0, mask);
+                        let h1 = vandq_s8(w1, mask);
+                        let h2 = vandq_s8(w2, mask);
+                        let h3 = vandq_s8(w3, mask);
                         for r in 0..RP {
-                            let ap = a.add(r * 2 * k + kk * 2);
+                            let ap = a.add(r * 2 * k + a_off);
                             let (a0, a1) = (vld1q_s8(ap), vld1q_s8(ap.add(16)));
-                            for p in 0..4 {
-                                smmla!(acc[r][p], a0, wv[p].0);
-                                smmla!(acc[r][p], a1, wv[p].1);
-                            }
+                            smmla!(acc[r][0], a0, l0);
+                            smmla!(acc[r][1], a0, l1);
+                            smmla!(acc[r][2], a0, l2);
+                            smmla!(acc[r][3], a0, l3);
+                            smmla!(acc[r][0], a1, h0);
+                            smmla!(acc[r][1], a1, h1);
+                            smmla!(acc[r][2], a1, h2);
+                            smmla!(acc[r][3], a1, h3);
                         }
-                        kk += 16;
+                        wp = wp.add(64);
+                        a_off += 32;
                     } else {
-                        let wp = w.add(kk * 8) as *const i8;
-                        let wv: [int8x16_t; 4] = core::array::from_fn(|p| vld1q_s8(wp.add(16 * p)));
+                        let w0 = vld1q_s8(wp);
+                        let w1 = vld1q_s8(wp.add(16));
+                        let w2 = vld1q_s8(wp.add(32));
+                        let w3 = vld1q_s8(wp.add(48));
                         for r in 0..RP {
-                            let a0 = vld1q_s8(a.add(r * 2 * k + kk * 2));
-                            for p in 0..4 {
-                                smmla!(acc[r][p], a0, wv[p]);
-                            }
+                            let a0 = vld1q_s8(a.add(r * 2 * k + a_off));
+                            smmla!(acc[r][0], a0, w0);
+                            smmla!(acc[r][1], a0, w1);
+                            smmla!(acc[r][2], a0, w2);
+                            smmla!(acc[r][3], a0, w3);
                         }
-                        kk += 8;
+                        wp = wp.add(64);
+                        a_off += 16;
                     }
                 }
-                for p in 0..4 {
-                    let s = wscale(sw.add(c * 8 + 2 * p));
-                    for r in 0..RP {
-                        let sc = vmulq_f32(vld1q_f32(sa.add((r * ng + c) * 4)), s);
-                        accf[r][p] = vfmaq_f32(accf[r][p], vcvtq_f32_s32(acc[r][p]), sc);
-                    }
+                let sw_p = sw.add(c * 8);
+                let s0 = wscale(sw_p);
+                let s1 = wscale(sw_p.add(2));
+                let s2 = wscale(sw_p.add(4));
+                let s3 = wscale(sw_p.add(6));
+                for r in 0..RP {
+                    let sav = vld1q_f32(sa.add((r * ng + c) * 4));
+                    accf[r][0] = vfmaq_f32(accf[r][0], vcvtq_f32_s32(acc[r][0]), vmulq_f32(sav, s0));
+                    accf[r][1] = vfmaq_f32(accf[r][1], vcvtq_f32_s32(acc[r][1]), vmulq_f32(sav, s1));
+                    accf[r][2] = vfmaq_f32(accf[r][2], vcvtq_f32_s32(acc[r][2]), vmulq_f32(sav, s2));
+                    accf[r][3] = vfmaq_f32(accf[r][3], vcvtq_f32_s32(acc[r][3]), vmulq_f32(sav, s3));
                 }
             }
             accf
@@ -1591,6 +1813,95 @@ mod neon {
                     _ => go!(1),
                 }
             }
+        }
+    }
+
+    /// i8mm: 1 row pair x 2 panels (16 outputs) at once: reuses each activation load across both panels.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "i8mm")]
+    pub unsafe fn panel_mm2<const INT4: bool>(
+        a: *const i8, sa: *const f32, w0: *const u8, w1: *const u8, sw0: *const f32, sw1: *const f32,
+        ng: usize, g: usize, bias: *const f32, out: *mut f32, stride: usize,
+    ) {
+        // SAFETY: caller guarantees 1 row pair of 2k codes and ng*4 scales, two full panels, 16 biases, and 2 rows of 16 outputs.
+        unsafe {
+            let mut accf0 = [vdupq_n_f32(0.0); 4];
+            let mut accf1 = [vdupq_n_f32(0.0); 4];
+            let steps = if INT4 { g / 16 } else { g / 8 };
+            if steps == 0 {
+                return;
+            }
+            let mask = vdupq_n_s8(0xf0u8 as i8);
+            let mut wp0 = w0 as *const i8;
+            let mut wp1 = w1 as *const i8;
+            let mut ap = a;
+            for c in 0..ng {
+                let mut acc0 = [vdupq_n_s32(0); 4];
+                let mut acc1 = [vdupq_n_s32(0); 4];
+                for _ in 0..steps {
+                    if INT4 {
+                        let a0 = vld1q_s8(ap);
+                        let a1 = vld1q_s8(ap.add(16));
+                        let v0 = vld1q_s8(wp0);
+                        let v1 = vld1q_s8(wp0.add(16));
+                        let v2 = vld1q_s8(wp0.add(32));
+                        let v3 = vld1q_s8(wp0.add(48));
+                        smmla!(acc0[0], a0, vshlq_n_s8::<4>(v0));
+                        smmla!(acc0[1], a0, vshlq_n_s8::<4>(v1));
+                        smmla!(acc0[2], a0, vshlq_n_s8::<4>(v2));
+                        smmla!(acc0[3], a0, vshlq_n_s8::<4>(v3));
+                        smmla!(acc0[0], a1, vandq_s8(v0, mask));
+                        smmla!(acc0[1], a1, vandq_s8(v1, mask));
+                        smmla!(acc0[2], a1, vandq_s8(v2, mask));
+                        smmla!(acc0[3], a1, vandq_s8(v3, mask));
+                        let u0 = vld1q_s8(wp1);
+                        let u1 = vld1q_s8(wp1.add(16));
+                        let u2 = vld1q_s8(wp1.add(32));
+                        let u3 = vld1q_s8(wp1.add(48));
+                        smmla!(acc1[0], a0, vshlq_n_s8::<4>(u0));
+                        smmla!(acc1[1], a0, vshlq_n_s8::<4>(u1));
+                        smmla!(acc1[2], a0, vshlq_n_s8::<4>(u2));
+                        smmla!(acc1[3], a0, vshlq_n_s8::<4>(u3));
+                        smmla!(acc1[0], a1, vandq_s8(u0, mask));
+                        smmla!(acc1[1], a1, vandq_s8(u1, mask));
+                        smmla!(acc1[2], a1, vandq_s8(u2, mask));
+                        smmla!(acc1[3], a1, vandq_s8(u3, mask));
+                        wp0 = wp0.add(64);
+                        wp1 = wp1.add(64);
+                        ap = ap.add(32);
+                    } else {
+                        let a0 = vld1q_s8(ap);
+                        smmla!(acc0[0], a0, vld1q_s8(wp0));
+                        smmla!(acc0[1], a0, vld1q_s8(wp0.add(16)));
+                        smmla!(acc0[2], a0, vld1q_s8(wp0.add(32)));
+                        smmla!(acc0[3], a0, vld1q_s8(wp0.add(48)));
+                        smmla!(acc1[0], a0, vld1q_s8(wp1));
+                        smmla!(acc1[1], a0, vld1q_s8(wp1.add(16)));
+                        smmla!(acc1[2], a0, vld1q_s8(wp1.add(32)));
+                        smmla!(acc1[3], a0, vld1q_s8(wp1.add(48)));
+                        wp0 = wp0.add(64);
+                        wp1 = wp1.add(64);
+                        ap = ap.add(16);
+                    }
+                }
+                let sav = vld1q_f32(sa.add(c * 4));
+                let swp0 = sw0.add(c * 8);
+                let swp1 = sw1.add(c * 8);
+                for p in 0..4 {
+                    accf0[p] = vfmaq_f32(accf0[p], vcvtq_f32_s32(acc0[p]), vmulq_f32(sav, wscale(swp0.add(2 * p))));
+                    accf1[p] = vfmaq_f32(accf1[p], vcvtq_f32_s32(acc1[p]), vmulq_f32(sav, wscale(swp1.add(2 * p))));
+                }
+            }
+            let (b0, b1, b2, b3) = (vld1q_f32(bias), vld1q_f32(bias.add(4)), vld1q_f32(bias.add(8)), vld1q_f32(bias.add(12)));
+            vst1q_f32(out, vaddq_f32(vcombine_f32(vget_low_f32(accf0[0]), vget_low_f32(accf0[1])), b0));
+            vst1q_f32(out.add(4), vaddq_f32(vcombine_f32(vget_low_f32(accf0[2]), vget_low_f32(accf0[3])), b1));
+            vst1q_f32(out.add(8), vaddq_f32(vcombine_f32(vget_low_f32(accf1[0]), vget_low_f32(accf1[1])), b2));
+            vst1q_f32(out.add(12), vaddq_f32(vcombine_f32(vget_low_f32(accf1[2]), vget_low_f32(accf1[3])), b3));
+            vst1q_f32(out.add(stride), vaddq_f32(vcombine_f32(vget_high_f32(accf0[0]), vget_high_f32(accf0[1])), b0));
+            vst1q_f32(out.add(stride + 4), vaddq_f32(vcombine_f32(vget_high_f32(accf0[2]), vget_high_f32(accf0[3])), b1));
+            vst1q_f32(out.add(stride + 8), vaddq_f32(vcombine_f32(vget_high_f32(accf1[0]), vget_high_f32(accf1[1])), b2));
+            vst1q_f32(out.add(stride + 12), vaddq_f32(vcombine_f32(vget_high_f32(accf1[2]), vget_high_f32(accf1[3])), b3));
         }
     }
 
@@ -1640,11 +1951,17 @@ mod neon {
         // and R rows of 8 outputs.
         unsafe {
             let mut accf = [[vdupq_n_f32(0.0); 2]; R];
+            let steps = g / 16;
+            if steps == 0 {
+                return;
+            }
+            let mask = vdupq_n_s8(0xf0u8 as i8);
+            let mut wp = w as *const i8;
+            let mut a_off = 0usize;
             for c in 0..ng {
                 let mut acc = [[vdupq_n_s32(0); 2]; R];
-                let mut kk = c * g;
-                while kk < (c + 1) * g {
-                    let av: [int8x16_t; R] = core::array::from_fn(|r| vld1q_s8(a.add(r * k + kk)));
+                for _ in 0..steps {
+                    let av: [int8x16_t; R] = core::array::from_fn(|r| vld1q_s8(a.add(r * k + a_off)));
                     // two k-steps (4 k each): their weights for outputs 0..4 and 4..8, against lanes $l0, $l1
                     macro_rules! half {
                         ($w0:expr, $w1:expr, $l0:literal, $l1:literal) => {
@@ -1652,6 +1969,8 @@ mod neon {
                             for r in 0..R {
                                 sdot_lane!(acc[r][0], w0.0, av[r], $l0);
                                 sdot_lane!(acc[r][1], w0.1, av[r], $l0);
+                            }
+                            for r in 0..R {
                                 sdot_lane!(acc[r][0], w1.0, av[r], $l1);
                                 sdot_lane!(acc[r][1], w1.1, av[r], $l1);
                             }
@@ -1659,17 +1978,19 @@ mod neon {
                     }
                     if INT4 {
                         // per 8 k: low nibbles the 4 k at k, high nibbles those at k + 4
-                        let wp = w.add(kk * 4) as *const i8;
-                        let ((l0, h0), (l1, h1)) = (unpack(vld1q_s8(wp)), unpack(vld1q_s8(wp.add(16))));
-                        half!((l0, l1), (h0, h1), "0", "1");
-                        let ((l2, h2), (l3, h3)) = (unpack(vld1q_s8(wp.add(32))), unpack(vld1q_s8(wp.add(48))));
-                        half!((l2, l3), (h2, h3), "2", "3");
+                        let v0 = vld1q_s8(wp);
+                        let v1 = vld1q_s8(wp.add(16));
+                        half!((vshlq_n_s8::<4>(v0), vshlq_n_s8::<4>(v1)), (vandq_s8(v0, mask), vandq_s8(v1, mask)), "0", "1");
+                        let v2 = vld1q_s8(wp.add(32));
+                        let v3 = vld1q_s8(wp.add(48));
+                        half!((vshlq_n_s8::<4>(v2), vshlq_n_s8::<4>(v3)), (vandq_s8(v2, mask), vandq_s8(v3, mask)), "2", "3");
+                        wp = wp.add(64);
                     } else {
-                        let wp = w.add(kk * 8) as *const i8;
                         half!((vld1q_s8(wp), vld1q_s8(wp.add(16))), (vld1q_s8(wp.add(32)), vld1q_s8(wp.add(48))), "0", "1");
                         half!((vld1q_s8(wp.add(64)), vld1q_s8(wp.add(80))), (vld1q_s8(wp.add(96)), vld1q_s8(wp.add(112))), "2", "3");
+                        wp = wp.add(128);
                     }
-                    kk += 16;
+                    a_off += 16;
                 }
                 let (s0, s1) = (vld1q_f32(sw.add(c * 8)), vld1q_f32(sw.add(c * 8 + 4)));
                 for r in 0..R {
@@ -1773,6 +2094,111 @@ mod neon {
             for r in 0..R {
                 vst1q_f32(out.add(r * stride), vaddq_f32(accf[r][0], b0));
                 vst1q_f32(out.add(r * stride + 4), vaddq_f32(accf[r][1], b1));
+            }
+        }
+    }
+
+    /// dotprod, 2 panels (16 outputs) at once for small row counts (R = 1 or 2): reuses each activation load across both panels.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[target_feature(enable = "dotprod")]
+    pub unsafe fn dot4_2p<const R: usize, const INT4: bool>(
+        a: *const i8, sa: *const f32, w0: *const u8, w1: *const u8, sw0: *const f32, sw1: *const f32,
+        k: usize, ng: usize, g: usize, bias: *const f32, out: *mut f32, stride: usize,
+    ) {
+        // SAFETY: caller guarantees R rows of k activations and ng scales, two full panels, 16 bias values, and R rows of 16 outputs.
+        unsafe {
+            let mut accf = [[vdupq_n_f32(0.0); 4]; R];
+            let steps = g / 16;
+            if steps == 0 {
+                return;
+            }
+            let mask = vdupq_n_s8(0xf0u8 as i8);
+            let mut wp0 = w0 as *const i8;
+            let mut wp1 = w1 as *const i8;
+            let mut a_off = 0usize;
+            for c in 0..ng {
+                let mut acc = [[vdupq_n_s32(0); 4]; R];
+                for _ in 0..steps {
+                    let av: [int8x16_t; R] = core::array::from_fn(|r| vld1q_s8(a.add(r * k + a_off)));
+                    macro_rules! half2 {
+                        ($p0:expr, $p1:expr, $q0:expr, $q1:expr, $l0:literal, $l1:literal) => {
+                            for r in 0..R {
+                                sdot_lane!(acc[r][0], $p0.0, av[r], $l0);
+                                sdot_lane!(acc[r][1], $p0.1, av[r], $l0);
+                                sdot_lane!(acc[r][2], $q0.0, av[r], $l0);
+                                sdot_lane!(acc[r][3], $q0.1, av[r], $l0);
+                            }
+                            for r in 0..R {
+                                sdot_lane!(acc[r][0], $p1.0, av[r], $l1);
+                                sdot_lane!(acc[r][1], $p1.1, av[r], $l1);
+                                sdot_lane!(acc[r][2], $q1.0, av[r], $l1);
+                                sdot_lane!(acc[r][3], $q1.1, av[r], $l1);
+                            }
+                        };
+                    }
+                    if INT4 {
+                        let a0 = vld1q_s8(wp0);
+                        let a1 = vld1q_s8(wp0.add(16));
+                        let b0 = vld1q_s8(wp1);
+                        let b1 = vld1q_s8(wp1.add(16));
+                        half2!(
+                            (vshlq_n_s8::<4>(a0), vshlq_n_s8::<4>(a1)),
+                            (vandq_s8(a0, mask), vandq_s8(a1, mask)),
+                            (vshlq_n_s8::<4>(b0), vshlq_n_s8::<4>(b1)),
+                            (vandq_s8(b0, mask), vandq_s8(b1, mask)),
+                            "0", "1"
+                        );
+                        let a2 = vld1q_s8(wp0.add(32));
+                        let a3 = vld1q_s8(wp0.add(48));
+                        let b2 = vld1q_s8(wp1.add(32));
+                        let b3 = vld1q_s8(wp1.add(48));
+                        half2!(
+                            (vshlq_n_s8::<4>(a2), vshlq_n_s8::<4>(a3)),
+                            (vandq_s8(a2, mask), vandq_s8(a3, mask)),
+                            (vshlq_n_s8::<4>(b2), vshlq_n_s8::<4>(b3)),
+                            (vandq_s8(b2, mask), vandq_s8(b3, mask)),
+                            "2", "3"
+                        );
+                        wp0 = wp0.add(64);
+                        wp1 = wp1.add(64);
+                    } else {
+                        half2!(
+                            (vld1q_s8(wp0), vld1q_s8(wp0.add(16))),
+                            (vld1q_s8(wp0.add(32)), vld1q_s8(wp0.add(48))),
+                            (vld1q_s8(wp1), vld1q_s8(wp1.add(16))),
+                            (vld1q_s8(wp1.add(32)), vld1q_s8(wp1.add(48))),
+                            "0", "1"
+                        );
+                        half2!(
+                            (vld1q_s8(wp0.add(64)), vld1q_s8(wp0.add(80))),
+                            (vld1q_s8(wp0.add(96)), vld1q_s8(wp0.add(112))),
+                            (vld1q_s8(wp1.add(64)), vld1q_s8(wp1.add(80))),
+                            (vld1q_s8(wp1.add(96)), vld1q_s8(wp1.add(112))),
+                            "2", "3"
+                        );
+                        wp0 = wp0.add(128);
+                        wp1 = wp1.add(128);
+                    }
+                    a_off += 16;
+                }
+                let (s0, s1) = (vld1q_f32(sw0.add(c * 8)), vld1q_f32(sw0.add(c * 8 + 4)));
+                let (s2, s3) = (vld1q_f32(sw1.add(c * 8)), vld1q_f32(sw1.add(c * 8 + 4)));
+                for r in 0..R {
+                    let x = *sa.add(r * ng + c);
+                    accf[r][0] = vfmaq_f32(accf[r][0], vcvtq_f32_s32(acc[r][0]), vmulq_n_f32(s0, x));
+                    accf[r][1] = vfmaq_f32(accf[r][1], vcvtq_f32_s32(acc[r][1]), vmulq_n_f32(s1, x));
+                    accf[r][2] = vfmaq_f32(accf[r][2], vcvtq_f32_s32(acc[r][2]), vmulq_n_f32(s2, x));
+                    accf[r][3] = vfmaq_f32(accf[r][3], vcvtq_f32_s32(acc[r][3]), vmulq_n_f32(s3, x));
+                }
+            }
+            let (b0, b1, b2, b3) = (vld1q_f32(bias), vld1q_f32(bias.add(4)), vld1q_f32(bias.add(8)), vld1q_f32(bias.add(12)));
+            for r in 0..R {
+                let row = out.add(r * stride);
+                vst1q_f32(row, vaddq_f32(accf[r][0], b0));
+                vst1q_f32(row.add(4), vaddq_f32(accf[r][1], b1));
+                vst1q_f32(row.add(8), vaddq_f32(accf[r][2], b2));
+                vst1q_f32(row.add(12), vaddq_f32(accf[r][3], b3));
             }
         }
     }
@@ -3923,11 +4349,11 @@ mod tests {
         }
     }
 
-    /// The matrix unit's products are the i8mm kernel's to the bit (CPUs with SME2; elsewhere nothing to compare).
+    /// The matrix unit's products are the `sdot` kernel's to the bit (CPUs with SME2; elsewhere nothing to compare).
     #[cfg(all(target_arch = "aarch64", target_vendor = "apple", feature = "std"))]
     #[test]
     fn sme_same_bits() {
-        if !sme::supported() || path() != Path::Mmla {
+        if !sme::supported() || path() != Path::Dot {
             eprintln!("sme_same_bits: no usable matrix unit, nothing compared");
             return;
         }
@@ -3955,7 +4381,7 @@ mod tests {
         for &(m, n, k, g, int4) in &shapes {
             let codes: Vec<i8> = (0..n * k).map(|_| if int4 { (rnd(&mut seed) * 8.0).floor().clamp(-8.0, 7.0) as i8 } else { (rnd(&mut seed) * 128.0).floor().clamp(-128.0, 127.0) as i8 }).collect();
             let scales: Vec<f32> = (0..n * k / g).map(|_| 0.001 + rnd(&mut seed).abs() * 0.05).collect();
-            let q = Quant::with_layout(n, k, g, int4, Lay::Pair, |j, p| codes[j * k + p], |j, c| scales[j * (k / g) + c]);
+            let q = Quant::with_layout(n, k, g, int4, Lay::Dot4, |j, p| codes[j * k + p], |j, c| scales[j * (k / g) + c]);
             let mut a: Vec<f32> = (0..m * k).map(|_| rnd(&mut seed)).collect();
             a[..g].fill(0.0); // a group of zeros
             let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
@@ -3970,13 +4396,75 @@ mod tests {
                     let got = run();
                     done += sme::products() - before;
                     for i in 0..m * n {
-                        assert!(want[i].to_bits() == got[i].to_bits() || want[i] == got[i], "m{m} n{n} k{k} g{g} int4 {int4} wide {wide} [{},{}]: {} vs {}", i / n, i % n, got[i], want[i]);
+                        assert!(want[i].to_bits() == got[i].to_bits(), "m{m} n{n} k{k} g{g} int4 {int4} wide {wide} [{},{}]: {} vs {}", i / n, i % n, got[i], want[i]);
                     }
                 }
             }
         }
         sme::TEST_MIN.set(None);
         assert_eq!(done, 4 * shapes.len(), "products on the matrix unit");
+    }
+
+    /// Every layout and kernel of the integer products against one plain reference: exact integer sums per group, then the
+    /// same float steps, for all row counts of the micro-kernels (single and two-panel ones), panels cut short by n, and
+    /// blocks of rows and of columns on several threads. The pair layout runs on this process's path (TINYASR_KERNEL).
+    #[cfg(all(target_arch = "aarch64", feature = "std"))]
+    #[test]
+    fn integer_layouts_match_the_reference() {
+        use crate::par::{Exec, Pool, enter};
+        if path() == Path::F32 {
+            return;
+        }
+        let ex = std::sync::Arc::new(Exec::Pool(Pool::new(3)));
+        let mut seed = 17;
+        let mut shapes = vec![(1, 2048, 64, 64), (2, 2050, 64, 32), (3, 2040, 64, 64), (66, 40, 64, 16)];
+        for m in 1..=11 {
+            for n in [1, 7, 8, 9, 15, 16, 17, 23, 24, 25, 32, 41] {
+                shapes.extend([(m, n, 16, 16), (m, n, 96, 32), (m, n, 64, 64)]);
+            }
+        }
+        for (m, n, k, g) in shapes {
+            for (int4, wide) in [(false, false), (true, false), (false, true), (true, true)] {
+                let m = if wide { 2 * m } else { m }; // rows of the product
+                let ng = k / g;
+                let codes: Vec<i8> = (0..n * k).map(|_| (rnd(&mut seed) * if int4 { 8.0 } else { 128.0 }).floor() as i8).collect();
+                let scales: Vec<f32> = (0..n * ng).map(|_| 0.01 + rnd(&mut seed).abs() * 0.05).collect();
+                let mut a: Vec<f32> = (0..m * k).map(|_| rnd(&mut seed)).collect();
+                a[..g].fill(0.0); // a silent group
+                let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
+                let (q, sa) = if wide { pack_rows16(&a, m / 2, k, g) } else { pack_rows(&a, m, k, g) };
+                let mut want = Vec::new();
+                for r in 0..m {
+                    for j in 0..n {
+                        let mut v = 0f32;
+                        for c in 0..ng {
+                            let sum: i32 = (c * g..(c + 1) * g).map(|p| q[r * k + p] as i32 * codes[j * k + p] as i32).sum();
+                            let (sum, sw) = if int4 { (16 * sum, scales[j * ng + c] / 16.0) } else { (sum, scales[j * ng + c]) };
+                            v = (sum as f32).mul_add(sw * sa[r * ng + c], v);
+                        }
+                        want.push(v + bias[j]);
+                    }
+                }
+                let mut lays = vec![Lay::Pair];
+                if std::arch::is_aarch64_feature_detected!("dotprod") {
+                    lays.push(Lay::Dot4);
+                }
+                if int4 {
+                    lays.push(Lay::Col4);
+                }
+                for lay in lays {
+                    let w = Quant::with_layout(n, k, g, int4, lay, |j, p| codes[j * k + p], |j, c| scales[j * ng + c]);
+                    let run = || w.gemm_as(&a, m, Some(&bias), wide);
+                    for got in [run(), enter(Some(&ex), run)] {
+                        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                            // the pair layout rounds the scales of 16-bit activations in the other order
+                            let same = if wide && lay == Lay::Pair { (g - w).abs() <= 1e-5 * (1.0 + w.abs()) } else { g.to_bits() == w.to_bits() };
+                            assert!(same, "{} m{m} n{n} k{k} g{ng} int4 {int4} wide {wide} [{},{}]: {g} vs {w}", lay.width(), i / n, i % n);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// The decoder's grouped convolution against its definition.

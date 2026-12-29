@@ -1,10 +1,12 @@
-//! `Quant` products on Arm's matrix unit (SME2, Apple M4 / A18 class and later): the integer arithmetic of the i8mm
-//! kernel (`neon::panel_mm`) - the same activation codes, exact int32 sums per group, the same float steps - so the
-//! results are the same bits. Off unless the host turns it on (`set_enabled`, `tinyasr_set_matrix_unit`; std builds:
-//! TINYASR_SME=1 / 0 overrides), and then only on a CPU with FEAT_SME2 and a 64-byte streaming vector.
+//! `Quant` products on Arm's matrix unit (SME2, Apple M4 / A18 class and later): the integer arithmetic of the `sdot`
+//! kernel (`neon::panel4`, the one Apple CPUs use) - the same activation codes, exact int32 sums per group, the same
+//! float steps - so the results are the same bits. Off unless the host turns it on (`set_matrix_unit`,
+//! `tinyasr_set_matrix_unit`; std builds: TINYASR_SME=1 / 0 overrides), and then only on a CPU with FEAT_SME2 and a
+//! 64-byte streaming vector.
 //!
-//! Weights stay the one copy in the `Lay::Pair` panels (the i8mm kernel reads the same bytes): 64 bytes hold 8 outputs
-//! x 8 k, and UZP.S of two neighbouring panels gives 16 outputs x 4 k, the operand of SMOPA; int4 bytes are expanded in
+//! Weights stay the one copy in the `Lay::Dot4` panels (the `sdot` kernel reads the same bytes): 64 bytes hold 2 steps
+//! of 4 k x 8 outputs, and ZIP.Q of two neighbouring panels gives, per step, 16 outputs x 4 k, the operand of SMOPA
+//! (outputs in the order 0-3, 8-11, 4-7, 12-15: the sums are put back in order with TBL); int4 bytes are expanded in
 //! registers (LSL #4, AND 0xf0). Activations are repacked per call: 16 rows x 4 k per vector.
 //!
 //! Safety of streaming mode:
@@ -17,7 +19,7 @@
 
 #![allow(unsafe_code)]
 
-use super::{Quant, pack_rows, pack_rows16};
+use super::{Lay, Quant, pack_rows, pack_rows16};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -25,7 +27,7 @@ use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 /// Products of fewer multiply-adds stay on the NEON kernels: below this, blocking the signals, entering the mode and
 /// repacking cost as much as the product.
 const MIN_WORK: usize = 1 << 18;
-/// `few_rows`.
+/// Up to how many rows `matvec` multiplies (at most 4: its accumulators).
 const FEW_ROWS: usize = 2;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
@@ -45,7 +47,7 @@ pub(super) fn state(set: Option<bool>) -> i32 {
         set_enabled(on);
     }
     // the sysctls only: the host may ask at launch, and no matrix-unit instruction runs before the first product
-    if !reported() || super::path() != super::Path::Mmla {
+    if !reported() || super::path() != super::Path::Dot {
         0
     } else {
         1 + wanted() as i32
@@ -62,9 +64,10 @@ pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }
 
-/// Whether the system reports what these kernels need: FEAT_SME2 and a streaming vector of at least 64 bytes.
+/// Whether the system reports what these kernels need: FEAT_SME2, a streaming vector of at least 64 bytes, and 64-bit
+/// pointers (`Job` as the assembly reads it; arm64_32 has 32-bit ones).
 fn reported() -> bool {
-    sysctl(c"hw.optional.arm.FEAT_SME2") != 0 && sysctl(c"hw.optional.arm.sme_max_svl_b") >= 64
+    cfg!(target_pointer_width = "64") && sysctl(c"hw.optional.arm.FEAT_SME2") != 0 && sysctl(c"hw.optional.arm.sme_max_svl_b") >= 64
 }
 
 /// Whether the CPU can run these kernels: `reported`, and a streaming vector of exactly 64 bytes (the layouts'). Reads
@@ -117,7 +120,12 @@ fn wanted() -> bool {
     #[cfg(feature = "std")]
     {
         static E: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-        if let Some(v) = *E.get_or_init(|| std::env::var("TINYASR_SME").ok().map(|v| v != "0")) {
+        let forced = E.get_or_init(|| match std::env::var("TINYASR_SME").as_deref() {
+            Ok("0") => Some(false),
+            Ok("1") => Some(true),
+            _ => None,
+        });
+        if let Some(v) = *forced {
             return v;
         }
     }
@@ -129,12 +137,6 @@ fn min_work() -> usize {
     if let Some(v) = TEST_MIN.get() {
         return v;
     }
-    #[cfg(feature = "std")]
-    {
-        static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        return *M.get_or_init(|| std::env::var("TINYASR_SME_MIN").ok().and_then(|v| v.parse().ok()).unwrap_or(MIN_WORK));
-    }
-    #[allow(unreachable_code)]
     MIN_WORK
 }
 
@@ -143,13 +145,14 @@ struct Job {
     act: *const i8, // blocks of 16 rows: for every 4 k, 16 rows x those 4 codes
     sa: *const f32, // per block of 16 rows, per group: 16 row scales
     rows: usize,
-    w: *const u8,       // the panels (Lay::Pair)
+    w: *const u8,       // the panels (Lay::Dot4)
     s: *const f32,      // their scales
     panels: usize,
     panel_bytes: usize,
     scale_bytes: usize, // per panel
     zero_w: *const u8,  // a panel of zeros, and its scales: stands in for the panels past the last
     zero_s: *const f32,
+    order: *const u32, // `ORDER`
     bias: *const f32, // padded to a multiple of 32
     out: *mut f32,    // rows x n
     n: usize,
@@ -158,6 +161,9 @@ struct Job {
     steps: usize, // weight vectors (per panel) in a group: g / 8, int4: g / 16
     int4: usize,
 }
+
+/// Where each output of a `matmul` tile's 16 columns is after ZIP.Q.
+static ORDER: [u32; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 4, 5, 6, 7, 12, 13, 14, 15];
 
 type Sigset = u32;
 const SIG_BLOCK: i32 = 1;
@@ -175,13 +181,12 @@ impl Drop for Unit {
     }
 }
 
-/// out (m x n) = a (m or, wide, m / 2 rows of k) x W^T + bias, as `Quant::block` over all rows and panels. False:
+/// out (m x n) = a (m or, wide, m / 2 rows of k) x W^T + bias, as `Quant::block4` over all rows and panels. False:
 /// not done (off, not supported, too small, the unit busy): the caller takes its own kernels.
 pub(super) fn gemm(q: &Quant, a: &[f32], m: usize, bias: &[f32], wide: bool, out: &mut [f32]) -> bool {
     let (n, k, g) = (q.n, q.k, q.group);
-    // two rows of int4 weights are one full row pair for the i8mm kernel, and it wins
-    let small = m * n * k < min_work() || (q.int4 && m == 2 && min_work() > 0);
-    if m == 0 || small || !wanted() || !supported() || svcr() != 0 {
+    let small = m * n * k < min_work();
+    if m == 0 || q.lay != Lay::Dot4 || small || !wanted() || !supported() || svcr() != 0 {
         return false;
     }
     let claim = || BUSY.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok();
@@ -198,17 +203,18 @@ pub(super) fn gemm(q: &Quant, a: &[f32], m: usize, bias: &[f32], wide: bool, out
     }
     let _unit = Unit;
     let ng = k / g;
-    let (rows, mut sa) = if wide { pack_rows16(a, m / 2, k, g) } else { pack_rows(a, m, k, g) };
-    if wide {
-        // the scales as `pack_act16` rounds them (`pack_rows16` multiplies in the other order)
-        for two in sa.chunks_exact_mut(2 * ng) {
-            let (hi, lo) = two.split_at_mut(ng);
-            hi.iter_mut().zip(lo).for_each(|(h, l)| *h = *l * 255.0);
-        }
-    }
+    let (rows, sa) = if wide { pack_rows16(a, m / 2, k, g) } else { pack_rows(a, m, k, g) };
     // few rows: multi-vector SDOT (a weight vector per instruction); more: SMOPA (16 rows of a tile at once)
-    let few = !q.int4 && m <= few_rows() && g % 32 == 0;
-    let (act, sab) = if few { (broadcast(&rows, m, k), sa) } else { (interleave(&rows, m, k), by_blocks(&sa, m, ng)) };
+    let few = !q.int4 && m <= FEW_ROWS && g % 32 == 0;
+    let act = if few { broadcast(&rows, m, k) } else { interleave(&rows, m, k) };
+    crate::pool::give_i8(rows);
+    let sab = if few {
+        sa
+    } else {
+        let b = by_blocks(&sa, m, ng);
+        crate::pool::give(sa);
+        b
+    };
     let np = n.div_ceil(8);
     let pb = q.panel_bytes();
     let zero_w = vec![0u8; pb];
@@ -230,6 +236,7 @@ pub(super) fn gemm(q: &Quant, a: &[f32], m: usize, bias: &[f32], wide: bool, out
         scale_bytes: ng * 8 * 4,
         zero_w: zero_w.as_ptr(),
         zero_s: zero_s.as_ptr(),
+        order: ORDER.as_ptr(),
         bias: b.as_ptr(),
         out: out.as_mut_ptr(),
         n,
@@ -255,35 +262,25 @@ pub(super) fn gemm(q: &Quant, a: &[f32], m: usize, bias: &[f32], wide: bool, out
         }
         pthread_sigmask(SIG_SETMASK, &old, core::ptr::null_mut());
     }
+    crate::pool::give_i8(act);
+    crate::pool::give(sab);
     #[cfg(test)]
     USED.set(USED.get() + 1);
     true
 }
 
-/// Up to how many rows `matvec` multiplies (at most 4: its accumulators).
-fn few_rows() -> usize {
-    #[cfg(feature = "std")]
-    {
-        static F: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-        return *F.get_or_init(|| std::env::var("TINYASR_SME_FEW").ok().and_then(|v| v.parse().ok()).unwrap_or(FEW_ROWS).min(4));
-    }
-    #[allow(unreachable_code)]
-    FEW_ROWS
-}
-
-/// Plain int8 rows (m x k) -> every 8 codes eight times over (a whole vector), the operand of `matvec`.
+/// Plain int8 rows (m x k) -> every 4 codes eight times over (half a vector), the operand of `matvec`: a half for each
+/// of the two 4 k steps in a panel's vector.
 fn broadcast(rows: &[i8], m: usize, k: usize) -> Vec<i8> {
     use core::arch::aarch64::*;
-    let mut out = vec![0i8; m * 8 * k];
-    assert!(k.is_multiple_of(8) && rows.len() >= m * k);
-    for (src, dst) in rows[..m * k].chunks_exact(8).zip(out.chunks_exact_mut(64)) {
-        // SAFETY: 8 codes in, 64 bytes out.
+    let mut out = crate::pool::any_i8(m * 8 * k); // every value is written
+    assert!(k.is_multiple_of(4) && rows.len() >= m * k);
+    for (src, dst) in rows[..m * k].chunks_exact(4).zip(out.chunks_exact_mut(32)) {
+        // SAFETY: 4 codes in, 32 bytes out.
         unsafe {
-            let v = vld1_s8(src.as_ptr());
-            let v = vcombine_s8(v, v);
-            for i in 0..4 {
-                vst1q_s8(dst.as_mut_ptr().add(16 * i), v);
-            }
+            let v = vreinterpretq_s8_s32(vld1q_dup_s32(src.as_ptr() as *const i32));
+            vst1q_s8(dst.as_mut_ptr(), v);
+            vst1q_s8(dst.as_mut_ptr().add(16), v);
         }
     }
     out
@@ -304,7 +301,7 @@ fn by_blocks(sa: &[f32], m: usize, ng: usize) -> Vec<f32> {
 fn interleave(rows: &[i8], m: usize, k: usize) -> Vec<i8> {
     use core::arch::aarch64::*;
     let blocks = m.div_ceil(16);
-    let mut out = vec![0i8; blocks * 16 * k];
+    let mut out = crate::pool::any_i8(blocks * 16 * k); // every value is written
     let zero = vec![0i8; k];
     assert!(k % 16 == 0 && rows.len() >= m * k);
     for b in 0..blocks {
@@ -338,7 +335,7 @@ fn interleave(rows: &[i8], m: usize, k: usize) -> Vec<i8> {
 /// left, x6 their first output row, x7 n, x8 first output column, x9 groups left, x10 group, x11 step, x16/x17
 /// activation cursors, x19-x22 weight cursors of 4 panels (32 outputs), x23-x26 their scale cursors, x27 bit 0: a
 /// second row block, bit 1: a second column block. ZA tiles za0..za3.s: row block x column block, 16 x 16 int32.
-/// z16/z17 column scales, z18/z19 bias, p2/p3 the columns of each block that are within n.
+/// z8 `ORDER`, z16/z17 column scales, z18/z19 bias, p2/p3 the columns of each block that are within n.
 #[unsafe(naked)]
 unsafe extern "C" fn matmul(job: *const Job) {
     core::arch::naked_asm!(
@@ -362,6 +359,8 @@ unsafe extern "C" fn matmul(job: *const Job) {
         "ldr x5, [x0, #{rows}]",
         "ldr x6, [x0, #{out}]",
         "ldr x7, [x0, #{n}]",
+        "ldr x13, [x0, #{order}]",
+        "ld1w {{z8.s}}, p0/z, [x13]",
         // ---- 32 rows
         "12:",
         "ldr x13, [x0, #{k}]",
@@ -441,10 +440,9 @@ unsafe extern "C" fn matmul(job: *const Job) {
         "add x20, x20, #64",
         "add x21, x21, #64",
         "add x22, x22, #64",
-        "uzp1 z24.s, z20.s, z21.s",
-        "uzp2 z25.s, z20.s, z21.s",
-        "uzp1 z26.s, z22.s, z23.s",
-        "uzp2 z27.s, z22.s, z23.s",
+        // per 4 k step, the 16 outputs of two panels (order: `ORDER`)
+        "zip {{z24.q-z25.q}}, z20.q, z21.q",
+        "zip {{z26.q-z27.q}}, z22.q, z23.q",
         "ld1b {{z0.b-z1.b}}, pn8/z, [x16]",
         "add x16, x16, #128",
         "MOPA z0, z1, z24, z25, z26, z27, za0, za1",
@@ -474,24 +472,20 @@ unsafe extern "C" fn matmul(job: *const Job) {
         "and z21.b, z21.b, #0xf0",
         "and z22.b, z22.b, #0xf0",
         "and z23.b, z23.b, #0xf0",
-        "uzp1 z24.s, z4.s, z5.s",
-        "uzp2 z25.s, z4.s, z5.s",
-        "uzp1 z26.s, z6.s, z7.s",
-        "uzp2 z27.s, z6.s, z7.s",
-        "uzp1 z28.s, z20.s, z21.s",
-        "uzp2 z29.s, z20.s, z21.s",
-        "uzp1 z30.s, z22.s, z23.s",
-        "uzp2 z31.s, z22.s, z23.s",
+        "zip {{z24.q-z25.q}}, z4.q, z5.q", // k, k + 8
+        "zip {{z26.q-z27.q}}, z6.q, z7.q",
+        "zip {{z28.q-z29.q}}, z20.q, z21.q", // k + 4, k + 12
+        "zip {{z30.q-z31.q}}, z22.q, z23.q",
         "ld1b {{z0.b-z1.b}}, pn8/z, [x16]",
         "ld1b {{z2.b-z3.b}}, pn8/z, [x16, #2, mul vl]",
         "add x16, x16, #256",
-        "MOPA z0, z1, z24, z25, z26, z27, za0, za1",
-        "MOPA z2, z3, z28, z29, z30, z31, za0, za1",
+        "MOPA z0, z1, z24, z28, z26, z30, za0, za1",
+        "MOPA z2, z3, z25, z29, z27, z31, za0, za1",
         "tbz x27, #0, 51f",
         "ld1b {{z0.b-z1.b}}, pn8/z, [x17]",
         "ld1b {{z2.b-z3.b}}, pn8/z, [x17, #2, mul vl]",
-        "MOPA z0, z1, z24, z25, z26, z27, za2, za3",
-        "MOPA z2, z3, z28, z29, z30, z31, za2, za3",
+        "MOPA z0, z1, z24, z28, z26, z30, za2, za3",
+        "MOPA z2, z3, z25, z29, z27, z31, za2, za3",
         "51:",
         "add x17, x17, #256",
         "subs x11, x11, #1",
@@ -549,6 +543,11 @@ unsafe extern "C" fn matmul(job: *const Job) {
         "mov w12, w15",
         "mova {{z4.s-z7.s}}, \\za\\()h.s[w12, 0:3]",
         "scvtf {{z4.s-z7.s}}, {{z4.s-z7.s}}",
+        // the columns back in order
+        "tbl z4.s, {{z4.s}}, z8.s",
+        "tbl z5.s, {{z5.s}}, z8.s",
+        "tbl z6.s, {{z6.s}}, z8.s",
+        "tbl z7.s, {{z7.s}}, z8.s",
         "ROW z4, \\pg",
         "ROW z5, \\pg",
         "ROW z6, \\pg",
@@ -607,6 +606,7 @@ unsafe extern "C" fn matmul(job: *const Job) {
         sbytes = const core::mem::offset_of!(Job, scale_bytes),
         zw = const core::mem::offset_of!(Job, zero_w),
         zs = const core::mem::offset_of!(Job, zero_s),
+        order = const core::mem::offset_of!(Job, order),
         bias = const core::mem::offset_of!(Job, bias),
         out = const core::mem::offset_of!(Job, out),
         n = const core::mem::offset_of!(Job, n),
@@ -617,12 +617,12 @@ unsafe extern "C" fn matmul(job: *const Job) {
     )
 }
 
-/// `matmul` for few rows of int8 weights (up to 4; used up to `FEW_ROWS`). A panel's vector holds 8 outputs x 8 k as
-/// 16 words of 4 k; against a vector that repeats the row's same 8 codes, SDOT gives per output two partial sums, added
-/// at the group end. Two panels (16 outputs) a pass. ZA array vectors w8 + 2r (first panel) and + 2r + 1 (second) of each
-/// quarter accumulate row r.
+/// `matmul` for few rows of int8 weights (up to `FEW_ROWS`). A panel's vector holds 8 outputs x 4 k (lanes 0-7), then
+/// the same outputs' next 4 k (lanes 8-15); against a vector whose halves repeat the row's same codes (`broadcast`),
+/// SDOT gives per output two partial sums, added at the group end. Two panels (16 outputs) a pass. ZA array vectors
+/// w8 + 2r (first panel) and + 2r + 1 (second) of each quarter accumulate row r.
 ///
-/// Registers: x1 the row codes at the group's start (rows x7stride = 8k bytes apart), x2 that stride, x3 row scales,
+/// Registers: x1 the row codes at the group's start (rows 8k bytes apart), x2 that stride, x3 row scales,
 /// x5 rows, x6 out, x7 n, x14 first output column, x9 groups left, x10 group, x11 step, x16 code cursor, x19/x20 weight
 /// cursors, x23/x24 their scale cursors. z20 column scales, z21 bias, p2 the columns within n.
 #[unsafe(naked)]
@@ -728,10 +728,15 @@ unsafe extern "C" fn matvec(job: *const Job) {
         "add z6.s, z6.s, z7.s",
         "add z0.s, z0.s, z2.s",
         "add z4.s, z4.s, z6.s",
-        "uzp1 z1.s, z0.s, z4.s",
-        "uzp2 z2.s, z0.s, z4.s",
-        "add z1.s, z1.s, z2.s",
-        "scvtf z1.s, p0/m, z1.s",
+        // lanes 0-7: the outputs' first 4 k of every 8, lanes 8-15: the other 4
+        "mov z1.d, z0.d",
+        "ext z1.b, z1.b, z0.b, #32",
+        "add z0.s, z0.s, z1.s",
+        "mov z1.d, z4.d",
+        "ext z1.b, z1.b, z4.b, #32",
+        "add z4.s, z4.s, z1.s",
+        "splice z0.s, p1, z0.s, z4.s",
+        "scvtf z1.s, p0/m, z0.s",
         "ld1rw {{z0.s}}, p0/z, [x11]",
         "add x11, x11, x15",
         "fmul z0.s, z0.s, z20.s",
