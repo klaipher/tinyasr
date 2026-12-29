@@ -37,6 +37,10 @@ const FILE_CAP: i64 = 25 * SR;
 /// Frames of overlap after a piece cut at the cap: the next piece starts 6 s before the cut.
 const OVERLAP: usize = (6 * SR / FR) as usize;
 
+/// Frames of a long recording (5 min): what is best for a message's speed gives way to memory (`decode_last`).
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+const LONG_FILE: usize = (300 * SR / FR) as usize;
+
 /// What the beam search adds per written token in a file's comparisons (`Model::search`).
 const BONUS: f32 = 0.2;
 
@@ -431,9 +435,13 @@ impl Transcription<'_> {
         p
     }
 
-    /// The audio's last piece, decoded with its closing end-of-turn check beside it (`closing` set; one language).
+    /// The audio's last piece, decoded with its closing end-of-turn check beside it (`closing` set; one language). A long
+    /// recording does without the third pass at once (50 MB): `finish` makes the check if the words need it.
     #[cfg(all(feature = "std", not(target_family = "wasm")))]
     fn decode_last(&self, pc: &mut Piece) -> Decoded {
+        if self.speech.frames() > LONG_FILE {
+            return self.decode_here(pc);
+        }
         let pre = pc.pre.take();
         let (m, audio, vf, langs, lang, beam, bonus, host) = (self.m, &self.speech.audio, &self.speech.vf, &self.langs, self.lang, self.beam, self.bonus, self.host);
         let (a, b, open0, quiet) = (pc.a, pc.b, pc.open0, pc.quiet);
