@@ -79,12 +79,17 @@ impl Fbank {
         let n = (off + x.len()) as isize;
         let start = (i * SHIFT) as isize + (SHIFT / 2) as isize - (LEN / 2) as isize;
         let mut w = [0f32; LEN];
-        for (j, v) in w.iter_mut().enumerate() {
-            let mut s = start + j as isize;
-            while s < 0 || s >= n {
-                s = if s < 0 { -s - 1 } else { 2 * n - 1 - s };
+        if start >= off as isize && (start as usize + LEN) <= off + x.len() {
+            let s0 = start as usize - off;
+            w.copy_from_slice(&x[s0..s0 + LEN]);
+        } else {
+            for (j, v) in w.iter_mut().enumerate() {
+                let mut s = start + j as isize;
+                while s < 0 || s >= n {
+                    s = if s < 0 { -s - 1 } else { 2 * n - 1 - s };
+                }
+                *v = x[s as usize - off];
             }
-            *v = x[s as usize - off];
         }
         let mean = w.iter().sum::<f32>() / LEN as f32;
         w.iter_mut().for_each(|v| *v -= mean);
@@ -92,16 +97,33 @@ impl Fbank {
             w[j] -= 0.97 * w[j - 1];
         }
         w[0] -= 0.97 * w[0];
-        let mut re = [0f32; FFT];
-        let mut im = [0f32; FFT];
-        for j in 0..LEN {
-            re[j] = w[j] * self.window[j];
+        // Real 512-point FFT via 256-point complex FFT: pack even samples in re, odd samples in im.
+        const H: usize = FFT / 2;
+        let mut re = [0f32; H];
+        let mut im = [0f32; H];
+        for k in 0..LEN / 2 {
+            re[k] = w[2 * k] * self.window[2 * k];
+            im[k] = w[2 * k + 1] * self.window[2 * k + 1];
         }
-        self.fft(&mut re, &mut im);
-        let mut pow = [0f32; FFT / 2];
-        for k in 0..FFT / 2 {
-            pow[k] = re[k] * re[k] + im[k] * im[k];
+        self.fft_half(&mut re, &mut im);
+        let mut pow = [0f32; H];
+        let x0 = re[0] + im[0];
+        pow[0] = x0 * x0;
+        for k in 1..H / 2 {
+            let nk = H - k;
+            let (zr, zi) = (re[k], im[k]);
+            let (znr, zni) = (re[nk], im[nk]);
+            let (er, ei) = (0.5 * (zr + znr), 0.5 * (zi - zni));
+            let (or, oi) = (0.5 * (zi + zni), 0.5 * (znr - zr));
+            let (c, s) = self.tw[k];
+            let (tr, ti) = (or * c - oi * s, or * s + oi * c);
+            let (ar, ai) = (er + tr, ei + ti);
+            let (br, bi) = (er - tr, ti - ei);
+            pow[k] = ar * ar + ai * ai;
+            pow[nk] = br * br + bi * bi;
         }
+        let q = H / 2;
+        pow[q] = re[q] * re[q] + im[q] * im[q];
         for (o, m) in out.iter_mut().zip(&self.mel) {
             let e: f32 = m.w.iter().zip(&pow[m.first..]).map(|(a, b)| a * b).sum();
             *o = e.max(f32::EPSILON).ln();
@@ -125,11 +147,12 @@ impl Fbank {
         out
     }
 
-    /// In-place radix-2 FFT of length 512.
-    fn fft(&self, re: &mut [f32; FFT], im: &mut [f32; FFT]) {
+    /// In-place radix-2 FFT of length FFT / 2 (256), reusing even-indexed twiddles from `self.tw`.
+    fn fft_half(&self, re: &mut [f32; FFT / 2], im: &mut [f32; FFT / 2]) {
+        const H: usize = FFT / 2;
         let mut j = 0;
-        for i in 1..FFT {
-            let mut bit = FFT >> 1;
+        for i in 1..H {
+            let mut bit = H >> 1;
             while j & bit != 0 {
                 j ^= bit;
                 bit >>= 1;
@@ -141,9 +164,9 @@ impl Fbank {
             }
         }
         let mut len = 2;
-        while len <= FFT {
+        while len <= H {
             let step = FFT / len;
-            for s in (0..FFT).step_by(len) {
+            for s in (0..H).step_by(len) {
                 for k in 0..len / 2 {
                     let (c, d) = self.tw[k * step];
                     let (a, b) = (s + k, s + k + len / 2);
@@ -155,6 +178,59 @@ impl Fbank {
                 }
             }
             len <<= 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every frame (the mirrored ones at both ends, and heard from an offset) against the same steps in f64 with the
+    /// power spectrum summed from its definition.
+    #[test]
+    fn frames_match_the_definition() {
+        let fb = Fbank::new();
+        let mut s = 1u32;
+        let x: Vec<f32> = (0..3 * SHIFT + 77)
+            .map(|i| {
+                s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+                0.3 * (i as f32 * 0.21).sin() + 0.1 * ((s >> 8) as f32 / (1u32 << 23) as f32 - 1.0)
+            })
+            .collect();
+        let n = x.len() as isize;
+        for i in 0..Fbank::num_frames(x.len()) {
+            let start = (i * SHIFT) as isize - 120;
+            let mut w: Vec<f64> = (0..LEN as isize)
+                .map(|j| {
+                    let mut s = start + j;
+                    while s < 0 || s >= n {
+                        s = if s < 0 { -s - 1 } else { 2 * n - 1 - s };
+                    }
+                    x[s as usize] as f64
+                })
+                .collect();
+            let mean = w.iter().sum::<f64>() / LEN as f64;
+            w.iter_mut().for_each(|v| *v -= mean);
+            (1..LEN).rev().for_each(|j| w[j] -= 0.97 * w[j - 1]);
+            w[0] -= 0.97 * w[0];
+            w.iter_mut().zip(&fb.window).for_each(|(v, h)| *v *= *h as f64);
+            let pow: Vec<f64> = (0..FFT / 2)
+                .map(|k| {
+                    let at = |f: fn(f64) -> f64| w.iter().enumerate().map(|(j, v)| v * f(2.0 * core::f64::consts::PI * ((k * j) % FFT) as f64 / FFT as f64)).sum::<f64>();
+                    at(f64::cos).powi(2) + at(f64::sin).powi(2)
+                })
+                .collect();
+            let mut got = [0f32; BINS];
+            fb.frame(&x, 0, i, &mut got);
+            for (b, (g, m)) in got.iter().zip(&fb.mel).enumerate() {
+                let want = m.w.iter().zip(&pow[m.first..]).map(|(a, b)| *a as f64 * b).sum::<f64>().ln();
+                assert!((*g as f64 - want).abs() < 2e-3, "frame {i}, bin {b}: {g} vs {want}");
+            }
+            let off = (start.max(0) as usize).min(x.len());
+            let mut late = [0f32; BINS];
+            fb.frame(&x[off..], off, i, &mut late);
+            assert_eq!(got, late, "frame {i} from sample {off}");
         }
     }
 }
