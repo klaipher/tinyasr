@@ -11,6 +11,10 @@ head commit when the app repositories pin them. Commits that change only these t
 
 ## Unreleased
 
+- 2026-12-29, r1230: the C header says how long each buffer is, which pointers may be NULL and which are not kept after the
+  call (`counted_by`, nullability, `noescape`, for Clang only; nothing for other compilers). Swift 6.4 then offers bounds-checked
+  `Span` calls. No code or ABI change.
+
 - The speedups of version 10 on our version 9 (2026-12-29, r1230; owner decision: we stay on version 9, same packs, same
   C interface). One commit each, after f8b2a9b and ba9af9a of the original project (Dmytro Karaush, GPL-3.0), fitted to
   our host encoder, `SpeechVad`, two-thread file pass and live front-end cache. In all, against the version 9 before

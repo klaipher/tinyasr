@@ -9,8 +9,40 @@
 #define TINYASR_H
 #include <stddef.h>
 #include <stdint.h>
+/* Annotations for importers and checkers (Swift's safe interop, clang's analyses): which pointers may be NULL, which
+ * arrays the call does not keep, and how many elements they hold. Clang only; gcc, MSVC, cbindgen's users and a clang
+ * without an attribute get nothing, so the prototypes and the ABI are the same everywhere. */
+#ifdef __clang__
+#if __has_feature(nullability)
+#define TINYASR_NULLABLE _Nullable
+#define TINYASR_NONNULL _Nonnull
+#endif
+#if __has_attribute(noescape)
+#define TINYASR_NOESCAPE __attribute__((__noescape__))
+#endif
+#if __has_feature(bounds_attributes) || __has_feature(bounds_safety_attributes)
+#define TINYASR_COUNTED_BY(n) __attribute__((__counted_by__(n)))
+#define TINYASR_COUNTED_BY_OR_NULL(n) __attribute__((__counted_by_or_null__(n)))
+#endif
+#endif
+#ifndef TINYASR_NULLABLE
+#define TINYASR_NULLABLE
+#define TINYASR_NONNULL
+#endif
+#ifndef TINYASR_NOESCAPE
+#define TINYASR_NOESCAPE
+#endif
+#ifndef TINYASR_COUNTED_BY
+#define TINYASR_COUNTED_BY(n)
+#define TINYASR_COUNTED_BY_OR_NULL(n)
+#endif
+
 #ifdef __cplusplus
 extern "C" {
+#endif
+#ifdef __clang__
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wnullability-extension" /* for -pedantic builds */
 #endif
 
 typedef struct tinyasr_models tinyasr_models;
@@ -29,18 +61,20 @@ uint32_t tinyasr_version(void);
 
 /* Model files from memory (copied): the recognizer (.tzf, int4, uncompressed; with its end-of-turn head, else a
  * sentence ends after 1.6 s of silence) and silero_vad.onnx (v5 or v6). NULL on failure, with the reason in err. */
-tinyasr_models *tinyasr_load(const uint8_t *asr, size_t asr_len, const uint8_t *vad, size_t vad_len, char *err,
-                             size_t err_len);
+tinyasr_models *TINYASR_NULLABLE tinyasr_load(const uint8_t *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(asr_len) asr, size_t asr_len,
+                               const uint8_t *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(vad_len) vad, size_t vad_len,
+                               char *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(err_len) err, size_t err_len);
 /* Optional paragraph / line-break model (.tpar, uncompressed, copied). Call after tinyasr_load while no session or
  * file is running; NULL disables paragraphing. When loaded, both live sessions and file transcriptions insert "\n" or
  * "\n\n" words (with join=true) at line and paragraph boundaries. Returns 1 on success, 0 on failure (reason in err). */
-int tinyasr_set_para(tinyasr_models *m, const uint8_t *para, size_t para_len, char *err, size_t err_len);
-void tinyasr_free(tinyasr_models *m);
-uint32_t tinyasr_chunk_ms(const tinyasr_models *m); /* 0 for NULL */
+int tinyasr_set_para(tinyasr_models *TINYASR_NULLABLE m, const uint8_t *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(para_len) para, size_t para_len,
+                     char *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(err_len) err, size_t err_len);
+void tinyasr_free(tinyasr_models *TINYASR_NULLABLE m);
+uint32_t tinyasr_chunk_ms(const tinyasr_models *TINYASR_NULLABLE m); /* 0 for NULL */
 /* The model's languages: codes its file names ("en", "uz_cyrillic", ...), in its order; the library knows none of its
  * own. Strings valid while the models are loaded; 0 / NULL for NULL or i out of range. */
-uint32_t tinyasr_lang_count(const tinyasr_models *m);
-const char *tinyasr_lang(const tinyasr_models *m, uint32_t i);
+uint32_t tinyasr_lang_count(const tinyasr_models *TINYASR_NULLABLE m);
+const char *TINYASR_NULLABLE tinyasr_lang(const tinyasr_models *TINYASR_NULLABLE m, uint32_t i);
 
 /* Threads. By default every call runs on the thread that makes it. The bigger steps of a pass (matrix products,
  * attention heads, row blocks of a layer) can be split over more threads instead, with the same results to the bit for
@@ -105,10 +139,11 @@ const char *tinyasr_lang(const tinyasr_models *m, uint32_t i);
  *
  * With the built-in threads, one parallel step of the models runs at a time: a session on another thread that reaches
  * a step meanwhile runs that step on its own thread (correct, just not split). */
-typedef void (*tinyasr_task)(void *ctx, size_t i);
-typedef void (*tinyasr_parallel_for)(void *user, size_t n, tinyasr_task task, void *ctx);
-void tinyasr_set_threads(tinyasr_models *m, uint32_t threads);
-void tinyasr_set_parallel_for(tinyasr_models *m, tinyasr_parallel_for parallel_for, void *user, uint32_t threads);
+typedef void (*tinyasr_task)(void *TINYASR_NONNULL ctx, size_t i);
+typedef void (*tinyasr_parallel_for)(void *TINYASR_NULLABLE user, size_t n, tinyasr_task TINYASR_NONNULL task, void *TINYASR_NONNULL ctx);
+void tinyasr_set_threads(tinyasr_models *TINYASR_NULLABLE m, uint32_t threads);
+void tinyasr_set_parallel_for(tinyasr_models *TINYASR_NULLABLE m, tinyasr_parallel_for TINYASR_NULLABLE parallel_for, void *TINYASR_NULLABLE user,
+                              uint32_t threads);
 
 #ifdef __APPLE__
 /* Apple targets with SME2 (M4 / A18 class and later): the integer matrix products can run on the CPU's matrix unit,
@@ -134,41 +169,47 @@ int tinyasr_matrix_unit(void);
  *                                      the last sentence is open: <= 0.5, its last word ends "..." (cut off mid-thought)
  */
 /* NULL if m is NULL. */
-tinyasr_session *tinyasr_session_new(const tinyasr_models *m, const char *langs, const char *start_lang,
-                                     double (*clock)(void), uint32_t beam, int low_cpu);
-const char *tinyasr_session_push(tinyasr_session *s, const float *pcm, size_t n);
-const char *tinyasr_session_finish(tinyasr_session *s);
-const char *tinyasr_session_lang(const tinyasr_session *s); /* the current language's code (valid while the models are loaded) */
-void tinyasr_session_free(tinyasr_session *s);
+tinyasr_session *TINYASR_NULLABLE tinyasr_session_new(const tinyasr_models *TINYASR_NULLABLE m, const char *TINYASR_NULLABLE TINYASR_NOESCAPE langs,
+                                       const char *TINYASR_NULLABLE TINYASR_NOESCAPE start_lang, double (*TINYASR_NULLABLE clock)(void), uint32_t beam,
+                                       int low_cpu);
+const char *TINYASR_NULLABLE tinyasr_session_push(tinyasr_session *TINYASR_NULLABLE s, const float *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(n) pcm, size_t n);
+const char *TINYASR_NULLABLE tinyasr_session_finish(tinyasr_session *TINYASR_NULLABLE s);
+const char *TINYASR_NULLABLE tinyasr_session_lang(const tinyasr_session *TINYASR_NULLABLE s); /* the current language's code (valid while the models are loaded) */
+void tinyasr_session_free(tinyasr_session *TINYASR_NULLABLE s);
 
 /* A recorded file (copied; langs and beam as for sessions): only the full-context pass, piece by piece. next returns the next piece's final
  * words as a JSON array of {"text","start","end"} (seconds), or NULL at the end. NULL if m is NULL. */
-tinyasr_file *tinyasr_file_new(const tinyasr_models *m, const float *pcm, size_t n, const char *langs, uint32_t beam);
+tinyasr_file *TINYASR_NULLABLE tinyasr_file_new(const tinyasr_models *TINYASR_NULLABLE m, const float *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(n) pcm, size_t n,
+                                 const char *TINYASR_NULLABLE TINYASR_NOESCAPE langs, uint32_t beam);
 
 /* A recording's speech flags (n samples, 16 kHz, copied), made before its pack and language are known (a message: beside
  * its language ID): Silero VAD from vad (silero_vad.onnx's bytes; read here, not kept), its steps through parallel_for
  * as tinyasr_set_parallel_for's (NULL: one thread). The same flags as a pack's own VAD. NULL if the VAD doesn't load. */
-tinyasr_speech *tinyasr_speech_new(const uint8_t *vad, size_t vad_len, const float *pcm, size_t n,
-                                   tinyasr_parallel_for parallel_for, void *user, uint32_t threads);
-void tinyasr_speech_free(tinyasr_speech *s); /* flags no file took */
+tinyasr_speech *TINYASR_NULLABLE tinyasr_speech_new(const uint8_t *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(vad_len) vad, size_t vad_len,
+                                     const float *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(n) pcm, size_t n,
+                                     tinyasr_parallel_for TINYASR_NULLABLE parallel_for, void *TINYASR_NULLABLE user, uint32_t threads);
+void tinyasr_speech_free(tinyasr_speech *TINYASR_NULLABLE s); /* flags no file took */
 /* As tinyasr_file_new, from the recording's speech flags (the VAD doesn't run again). Takes s (never free it after).
  * NULL if m or s is NULL. */
-tinyasr_file *tinyasr_file_new_speech(const tinyasr_models *m, tinyasr_speech *s, const char *langs, uint32_t beam);
-const char *tinyasr_file_lang(const tinyasr_file *f);
-const char *tinyasr_file_next(tinyasr_file *f);
-float tinyasr_file_progress(const tinyasr_file *f); /* 0..1; -1 for NULL */
-void tinyasr_file_free(tinyasr_file *f);
+tinyasr_file *TINYASR_NULLABLE tinyasr_file_new_speech(const tinyasr_models *TINYASR_NULLABLE m, tinyasr_speech *TINYASR_NULLABLE s, const char *TINYASR_NULLABLE TINYASR_NOESCAPE langs,
+                                        uint32_t beam);
+const char *TINYASR_NULLABLE tinyasr_file_lang(const tinyasr_file *TINYASR_NULLABLE f);
+const char *TINYASR_NULLABLE tinyasr_file_next(tinyasr_file *TINYASR_NULLABLE f);
+float tinyasr_file_progress(const tinyasr_file *TINYASR_NULLABLE f); /* 0..1; -1 for NULL */
+void tinyasr_file_free(tinyasr_file *TINYASR_NULLABLE f);
 
 /* A host's encoder for a file's full-context passes. Given fbank features (frames x 80) for the pack's language lang,
  * it writes te x D floats (D: the encoder's output width, 512 for every pack so far) into out (cap floats) and returns
  * te, or returns 0 to let tinyasr encode them itself. It may be called on any thread, one call at a time per file. */
-typedef size_t (*tinyasr_host_encoder)(void *user, const float *feats, size_t frames, uint32_t lang, float *out, size_t cap);
+typedef size_t (*tinyasr_host_encoder)(void *TINYASR_NULLABLE user, const float *TINYASR_NONNULL TINYASR_NOESCAPE TINYASR_COUNTED_BY(frames * 80) feats, size_t frames,
+                                       uint32_t lang, float *TINYASR_NONNULL TINYASR_NOESCAPE TINYASR_COUNTED_BY(cap) out, size_t cap);
 /* Every full-context encode of this file goes to enc (on whichever thread runs it) until the file is freed. Set it
  * before the first tinyasr_file_next. NULL: tinyasr's own. A live session never uses it. */
-void tinyasr_file_set_encoder(tinyasr_file *f, tinyasr_host_encoder enc, void *user);
+void tinyasr_file_set_encoder(tinyasr_file *TINYASR_NULLABLE f, tinyasr_host_encoder TINYASR_NULLABLE enc, void *TINYASR_NULLABLE user);
 /* tinyasr's own full-context encoder on the given features, for checking a host's: te x D floats into out (cap floats),
  * returning te; 0 on NULL, fewer than 16 frames, a language the pack lacks or too little room. */
-size_t tinyasr_encode_own(const tinyasr_models *m, const float *feats, size_t frames, uint32_t lang, float *out, size_t cap);
+size_t tinyasr_encode_own(const tinyasr_models *TINYASR_NULLABLE m, const float *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(frames * 80) feats, size_t frames,
+                          uint32_t lang, float *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(cap) out, size_t cap);
 
 /* Stage timers, for measuring where a pass's time goes (temporary). Off unless the process environment has
  * TINYASR_PROFILE (any value) when tinyasr first runs (read once); with TINYASR_TIMELINE as well, also a timeline of a
@@ -176,8 +217,11 @@ size_t tinyasr_encode_own(const tinyasr_models *m, const float *feats, size_t fr
  * timeline, into buf: UTF-8, NUL-terminated, cut to len - 1 bytes (nothing for NULL or 0). Process-wide; the stages
  * nest and add up over threads. */
 void tinyasr_prof_reset(void);
-void tinyasr_prof_report(char *buf, size_t len);
+void tinyasr_prof_report(char *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(len) buf, size_t len);
 
+#ifdef __clang__
+#pragma clang diagnostic pop
+#endif
 #ifdef __cplusplus
 }
 #endif

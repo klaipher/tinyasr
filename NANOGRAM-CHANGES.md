@@ -11,6 +11,11 @@ one code commit is left, our Accelerate commit (3 files, +108/-3, checked 2026-1
 (`scripts/build-on-device-speech.sh`); Android `TMessagesProj/jni/tinyasr` (`prebuild/build_rust_bundle.sh`). Manifest:
 `shared-libraries.json` in klaipher/nanogram-deps (`kind: fork`, branch `nanogram`).
 
+### The C header states buffer lengths and lifetimes (2026-12-29)
+
+Annotations for Clang and the Swift importer (`counted_by`, `noescape`, nullability), empty for other compilers; no code or ABI change. A host in Swift gets
+bounds-checked `Span` calls instead of pointer and length pairs.
+
 ### Cheaper live sessions
 - What: (1) the re-decode of the open sentence is spaced by its length (a fifth of it, 0.32 to 0.64 s; `low_cpu` 0.64
   to 0.8 s), runs early in an 80 ms gap after a word, and is skipped while the end-of-turn head says "finished" and at
