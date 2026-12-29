@@ -336,11 +336,12 @@ impl<'a> Tensors<'a> {
 
 // ---------------------------------------------------------------------------------------------- pieces
 
-/// log(1 + e^x), stable.
+/// SwooshL(x) = softplus(x - 4) - 0.08 x - 0.035, in place.
 fn swoosh_l(x: &mut [f32]) {
     crate::kernels::swoosh(x, 1.0, 1.0, 4.0, 0.035);
 }
 
+/// SwooshR(x) = softplus(x - 1) - 0.08 x - 0.313261687, in place.
 fn swoosh_r(x: &mut [f32]) {
     crate::kernels::swoosh(x, 1.0, 1.0, 1.0, 0.313_261_7);
 }
