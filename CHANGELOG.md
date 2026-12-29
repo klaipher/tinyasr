@@ -36,6 +36,8 @@ head commit when the app repositories pin them. Commits that change only these t
   - afb8d3e `file.rs`: the first words of a recording do not wait for the voice detector to hear all of it: 390 ms
     instead of 560 for 20 min. The paragraph tests read `TINYASR_TEST_PARA` and no longer skip silently.
   - f190921 `file.rs`: a recording over 5 min runs at most two passes at once: 243 -> 198 MB, 2 % longer.
+  - 51daf42 `kernels.rs`: the two-panel kernels refuse a bias shorter than the outputs (found in review; no pack can
+    reach it, the loader checks the lengths). 439b992: the kernel tests hold on every forced path.
   Checked: `cargo test --release --lib` with all `TINYASR_TEST_*` files, 42 pass with and without `accelerate` in each
   of `TINYASR_KERNEL` unset, neon, dot, i8mm; kernel tests also with `TINYASR_SME=1`, in a debug build and on x86_64.
 - int4 weights on plain NEON, the A12 (2026-12-29, r1230, e3117a7): `Lay::Col4`, eight outputs side by side, `mla` into
@@ -67,7 +69,7 @@ head commit when the app repositories pin them. Commits that change only these t
   three. Word error rate as before within noise. The numbers and their cost are in NANOGRAM-CHANGES.md, "Cheaper live
   sessions". Checked: `cargo test --release --lib` with the `TINYASR_TEST_*` files, 36 pass; with `--features
   accelerate` 35, `batched_probs_equal_chunked` fails as it did before (seventh digit).
-- Upstream 70dc778 merged (2026-12-26, r1226): library version 8, the commit Telegram-Android 13.4.6 pins. New: an
+- Upstream 70dc778 merged (2026-12-26, r1226): library version 9, the commit Telegram-Android 13.4.6 pins. New: an
   optional paragraph model (`tinyasr_set_para`, `models/tinypar.tpar.gz`; the "replace" event comes only when it is
   set), a second encoder type (Zapformer) and two model packs (pl-cs-sk, bg-sr-hr-bs-sl-mk). Conflicts in `src/file.rs`
   and `src/model.rs`: `Transcription` keeps our pieces beside the scan and reads one piece ahead for the paragraph
