@@ -11,11 +11,40 @@ head commit when the app repositories pin them. Commits that change only these t
 
 ## Unreleased
 
-- Integer products on Apple's matrix unit, SME2 (2026-12-29, r1230). `tinyasr_set_matrix_unit(1)`, off by default:
-  `Quant` products of 2^18 multiply-adds and more run in `src/kernels/sme.rs` (SMOPA; multi-vector SDOT for 1 or 2 rows
-  of int8 weights) on the same weights, the same bits as the i8mm kernel. M4, file passes and replayed live dictation at
-  2 and 4 threads: CPU -28 to -36 %, elapsed -17 to -25 %; the elapsed gain shrinks as more cores share the i8mm work,
-  and no Mac with 8 or more performance cores was measured. No iPhone has run it.
+- The speedups of version 10 on our version 9 (2026-12-29, r1230; owner decision: we stay on version 9, same packs, same
+  C interface). One commit each, after f8b2a9b and ba9af9a of the original project (Dmytro Karaush, GPL-3.0), fitted to
+  our host encoder, `SpeechVad`, two-thread file pass and live front-end cache. In all, against the version 9 before
+  them (M4, one thread, paired runs, en-ru-uk): files 15 % fewer CPU cycles and 10 % less energy (53.2 -> 45.0 M cycles
+  per second of audio; version 10: 45.7), live 13 % and 8 %; Zapformer packs 20 % and 19 % fewer cycles; a 20 min file
+  adds 198 MB instead of 813. Word error rate on 40 clips: files 7.28 (7.20 before; 95 % interval of the difference
+  -0.08 to +0.25), live 7.41 (7.49). No iPhone was measured. What was left out and why: NANOGRAM-CHANGES.md.
+  - 102a126 `fbank.rs`: a frame's spectrum from a 256-point complex FFT; 1 % fewer cycles.
+  - 69ed22b `vad.rs`: a recording in blocks of 8 s, not one batch as long as itself: 20 min 813 -> about 190 MB.
+    `batched_probs_equal_chunked` passes with `accelerate`: it compared bits, and `cblas_sgemm` rounds by the size of
+    the batch (184 000 chunks: at most 2.5e-6 apart, no speech flag differs).
+  - 81861b2 `model.rs`: the decoder runs all hypotheses at once, the beam keeps only its best candidates; 1 %.
+  - cc3cce2 `kernels/elementwise.rs`: swoosh, silu, sigmoid, softmax and sums of squares on 16 values at a time; a
+    value's bits do not depend on its place in the row. Files 3.6 %, live 3 %.
+  - ab804de `kernels.rs`, `kernels/sme.rs`: Apple CPUs multiply integer weights with sdot by default
+    (`TINYASR_KERNEL=i8mm` selects smmla), two panels at a time for one or two rows, activations quantized with NEON.
+    SME2 reads the same layout. Files 9 %, live 8 %; plain NEON (A12) 1 %.
+  - c020820 `kernels.rs`: f32 products without Accelerate (Android) in a 5 x 16 kernel written straight to the output;
+    7 % in such a build.
+  - 4d84157 `gemm_view`: attention reads its matrices in place, Zapformer prepares its position basis once per stack.
+    Files 1 %, live 1.4 %, Zapformer packs 3 %.
+  - 6eff1d8 Loading converts one tensor's numbers at a time; 6 % less energy to load a pack.
+  - afb8d3e `file.rs`: the first words of a recording do not wait for the voice detector to hear all of it: 390 ms
+    instead of 560 for 20 min. The paragraph tests read `TINYASR_TEST_PARA` and no longer skip silently.
+  - f190921 `file.rs`: a recording over 5 min runs at most two passes at once: 243 -> 198 MB, 2 % longer.
+  Checked: `cargo test --release --lib` with all `TINYASR_TEST_*` files, 42 pass with and without `accelerate` in each
+  of `TINYASR_KERNEL` unset, neon, dot, i8mm; kernel tests also with `TINYASR_SME=1`, in a debug build and on x86_64.
+- int4 weights on plain NEON, the A12 (2026-12-29, r1230, e3117a7): `Lay::Col4`, eight outputs side by side, `mla` into
+  int16. The same bits, 13 % fewer instructions for files on that path (an M4 forced to it).
+- Integer products on Apple's matrix unit, SME2 (2026-12-29, r1230, 3fd0d20). `tinyasr_set_matrix_unit(1)`, off by
+  default: `Quant` products of 2^18 multiply-adds and more run in `src/kernels/sme.rs` (SMOPA; multi-vector SDOT for 1 or
+  2 rows of int8 weights) on the same weights, the same bits as the sdot kernel. M4, one thread, on
+  against off (paired runs, the Mac loaded): files 28 % fewer cycles and 45 % less energy, live 26 to 34 % and 45 to
+  49 %; the same text. No Mac with 8 or more performance cores and no iPhone has run it.
 - Live sessions decode the open sentence less often (2026-12-29, r1230). `session.rs`: the wait between re-decodes
   grows with the sentence (a fifth of its length, 0.32 to 0.64 s; `low_cpu` 0.64 to 0.8 s), a re-decode due soon runs
   in an 80 ms gap after a word, none runs after the end-of-turn head said "finished" (the sentence end re-decodes

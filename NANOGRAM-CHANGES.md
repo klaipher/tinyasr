@@ -61,21 +61,47 @@ one code commit is left, our Accelerate commit (3 files, +108/-3, checked 2026-1
 
 ### Integer products on the matrix unit (SME2)
 - What: `src/kernels/sme.rs`, a hook in `Quant::gemm_as`, `tinyasr_set_matrix_unit` / `tinyasr_matrix_unit` (Apple
-  targets only). Off until the host turns it on; needs FEAT_SME2 and a 64-byte streaming vector. Reads the `Lay::Pair`
-  weights (no second copy; int4 expanded in registers), one thread at a time, signals blocked while in streaming mode.
+  targets only). Off until the host turns it on; needs FEAT_SME2 and a 64-byte streaming vector. Reads the `Lay::Dot4`
+  weights (no second copy; int4 expanded in registers), so it stays unused with `TINYASR_KERNEL=i8mm` or `neon`. One
+  thread at a time, signals blocked while in streaming mode.
 - Why: CPU time and speed of dictation on M4 and later (A18 and later iPhones once tried).
-- Exactness: the same activation codes, int32 sums and float steps as the i8mm kernel (`kernels::tests::sme_same_bits`,
+- Exactness: the same activation codes, int32 sums and float steps as the sdot kernel (`kernels::tests::sme_same_bits`,
   which sends every shape to the unit).
 - Where: `src/kernels/sme.rs`, `src/kernels.rs`, `src/ffi.rs`, `include/tinyasr.h`.
 - Upstream: no (could be offered).
 - Sync: conflicts only if `Quant`'s layout or `gemm_as` changes; `sme_same_bits` fails if the arithmetic differs.
 
+### Version 10's speedups on version 9
+- What: the original project's version 10 (f8b2a9b, ba9af9a; Dmytro Karaush, GPL-3.0) made recognition cheaper and also
+  changed the interface and the packs. We stay on version 9 (owner decision 2026-12-29) and carry the speedups over, one
+  commit each; the list with numbers is in [CHANGELOG.md](CHANGELOG.md). Only ours: the voice detector in blocks of 8 s,
+  `Lay::Col4` for the A12, one `View` / `gemm_view` for attention instead of four `Packed` constructors, the padded tail
+  in `kernels/elementwise.rs` (bits independent of the place, which `FrontCache` needs), two passes at once for
+  recordings over 5 min.
+- Why: CPU time, battery and memory: files 15 % and live 13 % fewer cycles, 20 min of audio 813 -> 198 MB.
+- Layouts: `Lay::Dot4` (sdot) on Apple CPUs that have it, `Lay::Pair` (smmla) on Android CPUs with i8mm, `Lay::Col4` for
+  int4 on plain NEON. The path is chosen at run time from the CPU's features, once; no kernel runs without its feature.
+  `integer_layouts_match_the_reference` compares every layout with one plain reference to the bit,
+  `gemm_matches_the_reference` every way to read an f32 matrix with an f64 product.
+- Exactness: every integer kernel gives the same bits, except that `Lay::Pair` rounds the scales of 16-bit activations
+  in the other order, as before; so sdot instead of i8mm on Apple CPUs, and the f32 functions, can change the words of a
+  noisy clip either way. Same error rate. One noisy clip in `low_cpu` loses three words the old version had on i8mm; the
+  old version loses them too on its sdot and NEON kernels.
+- Left out, with the reason: waking helper threads less often (`par.rs`; two threads, cycles 0.98 to 1.006, no gain);
+  the live-session fixes of 39021c5 (40 clips: error rate +0.21, 95 % interval 0.04 to 0.39; no fewer changed words);
+  attention and Zapformer's down-projection in int8 (they change what is recognized and cost more cycles with
+  Accelerate); one language per recognition, language detection inside this library, context hints, wasm, new packs,
+  reading a pack from a file handle (the interface stays that of version 9).
+- Where: `src/{fbank,file,kernels,model,pool,tinypar,vad,zapformer}.rs`, `src/kernels/{accelerate,elementwise,sme}.rs`.
+- Upstream: the ideas are upstream's; the parts listed as only ours could be offered.
+- Sync: a later merge of version 10 conflicts in all these files; take upstream's and re-apply the parts only ours.
+
 ### Accelerate for the f32 products (cargo feature `accelerate`)
 - What: with the feature on an Apple target, the `Packed` f32 products (attention's Q K^T and weights x V, the f32
   weights, Silero VAD) go to Accelerate's `cblas_sgemm`, which Apple runs on the CPU's matrix unit (AMX from A13 / M1,
   SME on M4 / A18 class), one call on the calling thread (the matrix unit is per cluster), instead of the NEON panel
-  kernel. Integer weights (i8mm / sdot / NEON) are unchanged. Off by default and ignored on other targets; the
-  consumer links Accelerate.framework.
+  kernel. Attention hands over the rows' strides (`gemm_view`), without copies. Integer weights (i8mm / sdot / NEON) are
+  unchanged. Off by default and ignored on other targets; the consumer links Accelerate.framework.
 - Why: CPU time and battery of on-device dictation and message transcription. The f32 products were 21% of a file
   pass and 10% of a stream on an M4. M4, one thread, 28.7 s of Russian on en-ru-uk, beam 4: file pass 632 -> 527 ms
   (i8mm path), 615 -> 503 ms (sdot path, as on A13 / A14 phones); 2 threads 381 -> 324 ms; stream (14.3 s in 100 ms
