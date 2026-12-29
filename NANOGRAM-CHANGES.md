@@ -59,6 +59,17 @@ one code commit is left, our Accelerate commit (3 files, +108/-3, checked 2026-1
 - Sync: conflicts in `session.rs` `frame` / `redecode` / `end_sentence` and `model.rs` `Embed`; keep ours and re-run
   the tests above.
 
+### Integer products on the matrix unit (SME2)
+- What: `src/kernels/sme.rs`, a hook in `Quant::gemm_as`, `tinyasr_set_matrix_unit` / `tinyasr_matrix_unit` (Apple
+  targets only). Off until the host turns it on; needs FEAT_SME2 and a 64-byte streaming vector. Reads the `Lay::Pair`
+  weights (no second copy; int4 expanded in registers), one thread at a time, signals blocked while in streaming mode.
+- Why: CPU time and speed of dictation on M4 and later (A18 and later iPhones once tried).
+- Exactness: the same activation codes, int32 sums and float steps as the i8mm kernel (`kernels::tests::sme_same_bits`,
+  which sends every shape to the unit).
+- Where: `src/kernels/sme.rs`, `src/kernels.rs`, `src/ffi.rs`, `include/tinyasr.h`.
+- Upstream: no (could be offered).
+- Sync: conflicts only if `Quant`'s layout or `gemm_as` changes; `sme_same_bits` fails if the arithmetic differs.
+
 ### Accelerate for the f32 products (cargo feature `accelerate`)
 - What: with the feature on an Apple target, the `Packed` f32 products (attention's Q K^T and weights x V, the f32
   weights, Silero VAD) go to Accelerate's `cblas_sgemm`, which Apple runs on the CPU's matrix unit (AMX from A13 / M1,

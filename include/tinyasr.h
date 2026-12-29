@@ -110,6 +110,16 @@ typedef void (*tinyasr_parallel_for)(void *user, size_t n, tinyasr_task task, vo
 void tinyasr_set_threads(tinyasr_models *m, uint32_t threads);
 void tinyasr_set_parallel_for(tinyasr_models *m, tinyasr_parallel_for parallel_for, void *user, uint32_t threads);
 
+#ifdef __APPLE__
+/* Apple targets with SME2 (M4 / A18 class and later): the integer matrix products can run on the CPU's matrix unit,
+ * with the same results to the bit, on the calling thread (at most one thread in the process at a time; other products
+ * stay on the usual kernels and threads). Off until turned on; process-wide, at any time. Both return the state:
+ * 0 no usable unit (the CPU, the system, or the target), 1 there but off, 2 on. While a product runs on the unit the
+ * calling thread's signals are blocked (a handler run in streaming mode would fault). */
+int tinyasr_set_matrix_unit(int on);
+int tinyasr_matrix_unit(void);
+#endif
+
 /* Live audio. langs: the codes of the languages to recognize in, comma-separated ("en", "en,ru"; NULL or "": all of
  * the model's; codes the model lacks are ignored), e.g. from a language ID the host runs. One fixes the language; with several every full-context pass runs in each of them and
  * the surest wins (that many times the cost). Starts from start_lang (may be NULL: the first).

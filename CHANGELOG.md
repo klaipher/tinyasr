@@ -11,6 +11,11 @@ head commit when the app repositories pin them. Commits that change only these t
 
 ## Unreleased
 
+- Integer products on Apple's matrix unit, SME2 (2026-12-29, r1230). `tinyasr_set_matrix_unit(1)`, off by default:
+  `Quant` products of 2^18 multiply-adds and more run in `src/kernels/sme.rs` (SMOPA; multi-vector SDOT for 1 or 2 rows
+  of int8 weights) on the same weights, the same bits as the i8mm kernel. M4, file passes and replayed live dictation at
+  2 and 4 threads: CPU -28 to -36 %, elapsed -17 to -25 %; the elapsed gain shrinks as more cores share the i8mm work,
+  and no Mac with 8 or more performance cores was measured. No iPhone has run it.
 - Live sessions decode the open sentence less often (2026-12-29, r1230). `session.rs`: the wait between re-decodes
   grows with the sentence (a fifth of its length, 0.32 to 0.64 s; `low_cpu` 0.64 to 0.8 s), a re-decode due soon runs
   in an 80 ms gap after a word, none runs after the end-of-turn head said "finished" (the sentence end re-decodes

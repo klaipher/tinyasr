@@ -133,6 +133,21 @@ pub extern "C" fn tinyasr_version() -> u32 {
     crate::version()
 }
 
+/// Integer matrix products on the CPU's matrix unit (Apple's SME2), the same results to the bit, off by default. Turns
+/// it on (`on` != 0) or off, for the whole process; returns the state after, as `tinyasr_matrix_unit`.
+#[cfg(target_vendor = "apple")]
+#[unsafe(no_mangle)]
+pub extern "C" fn tinyasr_set_matrix_unit(on: i32) -> i32 {
+    crate::kernels::matrix_unit(Some(on != 0))
+}
+
+/// 0: no usable matrix unit (CPU, system or target), 1: there but off, 2: on.
+#[cfg(target_vendor = "apple")]
+#[unsafe(no_mangle)]
+pub extern "C" fn tinyasr_matrix_unit() -> i32 {
+    crate::kernels::matrix_unit(None)
+}
+
 /// Load the models from memory (copied; the caller may free them after). On failure
 /// returns null and writes the reason (NUL-terminated, truncated) to `err` if not null.
 #[unsafe(no_mangle)]
