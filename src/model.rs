@@ -24,7 +24,7 @@ use alloc::format;
 pub struct Tensors<'a> {
     pub(crate) cfg: BTreeMap<String, i32>,
     pub(crate) text: BTreeMap<String, String>, // TZF3: text settings (language codes and rules)
-    t: BTreeMap<String, (Vec<usize>, Data<'a>)>,
+    t: BTreeMap<String, (Vec<usize>, Stored<'a>)>,
     pub pieces: Vec<String>,
 }
 
@@ -32,6 +32,25 @@ pub struct Tensors<'a> {
 pub(crate) enum Data<'a> {
     F32(Vec<f32>),
     Int(Ints<'a>),
+}
+
+/// A tensor as in the file: its numbers are read when it is taken, one tensor at a time.
+enum Stored<'a> {
+    F32(&'a [u8]),
+    Int { bits: u8, group: usize, row: usize, raw: &'a [u8], scale: &'a [u8], half: bool },
+}
+
+impl<'a> Stored<'a> {
+    fn data(self) -> Data<'a> {
+        let f32s = |b: &[u8]| b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        match self {
+            Stored::F32(b) => Data::F32(f32s(b)),
+            Stored::Int { bits, group, row, raw, scale, half } => {
+                let scale = if half { scale.chunks_exact(2).map(|c| f16(u16::from_le_bytes([c[0], c[1]]))).collect() } else { f32s(scale) };
+                Data::Int(Ints { bits, group, row, scale, raw })
+            }
+        }
+    }
 }
 
 /// Integer codes, still as in the file (read where needed, never unpacked whole).
@@ -198,8 +217,7 @@ impl<'a> Tensors<'a> {
             if !integer {
                 r.align4();
                 let raw = r.take(n.checked_mul(4).ok_or(BAD)?)?;
-                let v = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-                t.insert(k, (dims, Data::F32(v)));
+                t.insert(k, (dims, Stored::F32(raw)));
                 continue;
             }
             let (bits, group, st) = (r.u8()?, r.u32()?, r.u8()?);
@@ -217,12 +235,9 @@ impl<'a> Tensors<'a> {
             };
             r.align4();
             let ns = total / group;
-            let scale = if st == 1 {
-                r.take(ns.checked_mul(2).ok_or(BAD)?)?.chunks_exact(2).map(|c| f16(u16::from_le_bytes([c[0], c[1]]))).collect()
-            } else {
-                r.take(ns.checked_mul(4).ok_or(BAD)?)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
-            };
-            t.insert(k, (dims, Data::Int(Ints { bits, group, row, scale, raw })));
+            let half = st == 1;
+            let scale = r.take(ns.checked_mul(if half { 2 } else { 4 }).ok_or(BAD)?)?;
+            t.insert(k, (dims, Stored::Int { bits, group, row, raw, scale, half }));
         }
         let pieces = (0..r.u32()?).map(|_| r.str()).collect::<R<Vec<_>>>()?;
         Ok(Tensors { cfg, text, t, pieces })
@@ -235,7 +250,7 @@ impl<'a> Tensors<'a> {
     }
 
     fn get(&mut self, k: &str) -> R<(Vec<usize>, Vec<f32>)> {
-        let (d, v) = self.t.remove(k).ok_or(MISSING)?;
+        let (d, v) = self.take(k)?;
         let v = v.f32(&d); // integer tensors always have a row dimension (parse)
         Ok((d, v))
     }
@@ -258,7 +273,7 @@ impl<'a> Tensors<'a> {
 
     /// The tensor itself (f32 or integer codes), removed.
     pub(crate) fn take(&mut self, k: &str) -> R<(Vec<usize>, Data<'a>)> {
-        self.t.remove(k).ok_or(MISSING)
+        self.t.remove(k).map(|(d, t)| (d, t.data())).ok_or(MISSING)
     }
 
     pub(crate) fn has(&self, k: &str) -> bool {
@@ -298,7 +313,7 @@ impl<'a> Tensors<'a> {
 
     /// As `linear`, for tensors not named X.weight / X.bias (the LSTM's weight_ih_l0 ...).
     fn linear_named(&mut self, name: &str, bias: Option<&str>, n: Option<usize>, kk: usize) -> R<Linear> {
-        let (d, data) = self.t.remove(name).ok_or(MISSING)?;
+        let (d, data) = self.take(name)?;
         let rows = *d.first().ok_or(SHAPE)?;
         let cols: usize = d[1..].iter().product();
         if rows == 0 || n.is_some_and(|n| n != rows) || cols != kk || kk == 0 {
