@@ -11,6 +11,28 @@ head commit when the app repositories pin them. Commits that change only these t
 
 ## Unreleased
 
+- Live sessions decode the open sentence less often (2026-12-29, r1230). `session.rs`: the wait between re-decodes
+  grows with the sentence (a fifth of its length, 0.32 to 0.64 s; `low_cpu` 0.64 to 0.8 s), a re-decode due soon runs
+  in an 80 ms gap after a word, none runs after the end-of-turn head said "finished" (the sentence end re-decodes
+  anyway), and the sentence end keeps the last pass only if that heard a pause after the last word. `low_cpu` no longer
+  searches greedily between sentence ends (greedy wrote phrases nobody said, and they stayed in the text) and leaves
+  6x a pass's time between passes (3x before): it is meant for the plain clock, not one at twice the rate.
+  `model.rs` `FrontCache`: a re-decode takes over the fbank frames and the front end's later convolution, ConvNeXt
+  and output rows of the audio it shares with the last one, bit for bit the same result (integer kernels only).
+  A re-decode that leaves out two or more words at the start of the open sentence no longer takes them away, however
+  many new words it wrote (`keep_start`; fewer passes made that case lose "бо, будь ласка, сьогодні" for good). It finds
+  the place by the word itself, so the same words timed later are not doubled ("Я не знаю. Я не придумав") and no word
+  between goes. A sentence's last pass that writes nothing (the beam prefers silence on some noisy speech) is searched
+  again greedily if words were said; with fewer passes before it that left the stream's half of a word ("ton" for
+  "tonight"). A sentence's end no longer adds the stream's copy of the last word ("the whole way. way.", upstream too),
+  and the end of the audio keeps the stream's words when both searches write nothing. With the streaming tail dropped
+  the end-of-turn head's time counts 3x in `low_cpu`, like the pass's, not 6x.
+  File transcription is byte for byte as before.
+  The saving depends on the speed of the device, because the gap rule already limited a slow one: 46% fewer
+  instructions at M4 speed, 39% at half of it, 19% at a quarter, 9% at a sixth; `low_cpu` 14%, 20% and 27% at the first
+  three. Word error rate as before within noise. The numbers and their cost are in NANOGRAM-CHANGES.md, "Cheaper live
+  sessions". Checked: `cargo test --release --lib` with the `TINYASR_TEST_*` files, 36 pass; with `--features
+  accelerate` 35, `batched_probs_equal_chunked` fails as it did before (seventh digit).
 - Upstream 70dc778 merged (2026-12-26, r1226): library version 8, the commit Telegram-Android 13.4.6 pins. New: an
   optional paragraph model (`tinyasr_set_para`, `models/tinypar.tpar.gz`; the "replace" event comes only when it is
   set), a second encoder type (Zapformer) and two model packs (pl-cs-sk, bg-sr-hr-bs-sl-mk). Conflicts in `src/file.rs`

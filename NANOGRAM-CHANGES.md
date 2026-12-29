@@ -11,6 +11,54 @@ one code commit is left, our Accelerate commit (3 files, +108/-3, checked 2026-1
 (`scripts/build-on-device-speech.sh`); Android `TMessagesProj/jni/tinyasr` (`prebuild/build_rust_bundle.sh`). Manifest:
 `shared-libraries.json` in klaipher/nanogram-deps (`kind: fork`, branch `nanogram`).
 
+### Cheaper live sessions
+- What: (1) the re-decode of the open sentence is spaced by its length (a fifth of it, 0.32 to 0.64 s; `low_cpu` 0.64
+  to 0.8 s), runs early in an 80 ms gap after a word, and is skipped while the end-of-turn head says "finished" and at
+  a sentence end if the last one heard the pause and nothing is new; (2) `low_cpu` keeps the beam (upstream 8's version
+  searched greedily between sentence ends) and leaves 6x a pass's time between passes (upstream 3x), on the plain
+  clock; (3) `FrontCache` reuses the fbank frames and the front end after its second convolution for the unchanged
+  start of the audio (Zipformer2 packs with integer weights on the NEON kernels; anything else computes everything);
+  (4) `keep_start`: two or more words a re-decode left out at the start of the open sentence stay; where the new words
+  begin among the old ones is found by the word (within 0.5 s), else by time; (5) `again`: a sentence's last pass that
+  wrote nothing is searched again greedily if the stream (or, without it, the VAD) heard words the text does not have;
+  (6) `stream_tail`: a sentence's end takes the stream's words without its copy of the last ones, as the screen does,
+  and so does the end of the audio when nothing else wrote them.
+- Why: battery. Upstream's default re-decodes about 3 times a second. 40 dictations (1260 s, ru / uk / en, clean and
+  noisy) on an M4 with `accelerate`, the session's clock scaled to imitate a slower device; before -> after, per second
+  of audio. Phones not measured.
+
+  | Mode, speed | G instructions | Word error rate, % | Shown words changed per 100 | First shown, median s |
+  |---|---|---|---|---|
+  | normal, M4 | 3.54 -> 1.93 | 7.6 -> 7.5 | 54 -> 36 | 0.14 -> 0.25 |
+  | normal, 1/2 | 3.18 -> 1.93 | 7.5 -> 7.5 | 51 -> 36 | 0.21 -> 0.32 |
+  | normal, 1/4 | 2.25 -> 1.81 | 7.7 -> 7.5 | 42 -> 37 | 0.47 -> 0.46 |
+  | normal, 1/6 | 1.77 -> 1.61 | 7.3 -> 7.4 | 33 -> 36 | 0.67 -> 0.62 |
+  | `low_cpu`, M4 | 1.85 -> 1.60 | 7.7 -> 7.3 | 50 -> 31 | 0.29 -> 0.35 |
+  | `low_cpu`, 1/2 | 1.79 -> 1.43 | 7.9 -> 7.3 | 49 -> 31 | 0.35 -> 0.46 |
+  | `low_cpu`, 1/4 | 1.50 -> 1.08 | 7.9 -> 7.1 | 44 -> 23 | 0.52 -> 0.63 |
+
+  CPU time and energy at M4 speed, normal mode, 8 of the dictations, old and new in turn: about 247 -> 137 ms, 1136 ->
+  628 mJ (they move with the load of the machine, the instructions do not). The word error rates differ within noise
+  except `low_cpu` at 1/4 (better).
+- Cost: words show about 0.1 s later where the saving is large; at a sixth of M4 speed shown words change a little more
+  often; `low_cpu` at a quarter makes a sentence final later (95th percentile 11.6 -> 17 to 19 s, by the run). A single
+  word a re-decode leaves out at the start can still go, as upstream ("Do you want" -> "you want"): of 7 such places in
+  the 40 dictations 4 were words that had been said, 3 were corrections. The wait counts the silence before a sentence,
+  so after a pause of 3.2 s or more it starts at the longest one.
+- Exactness: the first 2 convolutions are f32 products, and Accelerate rounds a row by the size of its batch, so they
+  are computed whole every time and reuse starts after them, keyed by the bits of their output.
+  `model::front_cache_tests` (env `TINYASR_TEST_MODEL`, optional `TINYASR_TEST_AUDIO`) compares every pass with an
+  uncached one. File transcription is byte for byte the same on the 40 dictations.
+- Tests of the rules: `session::tests` `redecode_waits`, `gap_after_a_redecode`, `a_sentence_end_hears_the_last_word_out`,
+  `a_redecode_keeps_the_phrase_it_left_out`, `a_redecode_meets_the_kept_words_at_its_first_word`,
+  `the_stream_does_not_repeat_the_last_words`; with the `TINYASR_TEST_ASR` / `_VAD` / `_SPEECH` files (skipped without)
+  `a_sentence_end_does_not_double_the_last_word`, `a_blank_last_pass_is_searched_again`,
+  `the_head_counts_like_the_redecode`.
+- Where: `src/session.rs`, `src/model.rs`, `src/lib.rs`.
+- Upstream: no (could be offered).
+- Sync: conflicts in `session.rs` `frame` / `redecode` / `end_sentence` and `model.rs` `Embed`; keep ours and re-run
+  the tests above.
+
 ### Accelerate for the f32 products (cargo feature `accelerate`)
 - What: with the feature on an Apple target, the `Packed` f32 products (attention's Q K^T and weights x V, the f32
   weights, Silero VAD) go to Accelerate's `cblas_sgemm`, which Apple runs on the CPU's matrix unit (AMX from A13 / M1,

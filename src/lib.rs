@@ -194,20 +194,12 @@ impl Models {
     /// The full-context pass in the one of `langs` the model is most sure of (mean token log-probability): (tokens,
     /// that language; None if it wrote nothing). `serial_dec`, `bonus`: as `model::Model::full`.
     fn full(&self, x: &[f32], langs: &[usize], beam: usize, serial_dec: bool, bonus: f32) -> (Vec<crate::model::Token>, Option<usize>) {
-        if let [l] = langs {
-            return (self.asr.full(x, *l, beam, serial_dec, bonus), Some(*l));
-        }
-        let mut best: Option<(f32, Vec<crate::model::Token>, usize)> = None;
-        for &l in langs {
-            let t = self.asr.full(x, l, beam, serial_dec, bonus);
-            let sc = if t.is_empty() { -1e9 } else { t.iter().map(|k| k.logp).sum::<f32>() / t.len() as f32 };
-            if best.as_ref().is_none_or(|b| sc > b.0) {
-                best = Some((sc, t, l));
-            }
-        }
-        let (_, t, l) = best.unwrap();
-        let l = if t.is_empty() { None } else { Some(l) };
-        (t, l)
+        surest(langs, |l| self.asr.full(x, l, beam, serial_dec, bonus))
+    }
+
+    /// `full` for a live session's re-decodes (the search on the calling thread, no bonus), reusing what `cache` holds.
+    fn full_live(&self, x: &[f32], langs: &[usize], beam: usize, cache: &mut model::FrontCache) -> (Vec<crate::model::Token>, Option<usize>) {
+        surest(langs, |l| self.asr.full_cached(x, l, beam, true, cache))
     }
 
     /// P(the speaker has finished) at the end of `turn` (the audio since the last sentence end, with the pause); None
@@ -215,6 +207,24 @@ impl Models {
     fn eou(&self, turn: &[f32], lang: usize) -> Option<f32> {
         self.asr.full_head(turn, lang).1
     }
+}
+
+/// `full` in each of `langs`, the surest kept (see [`Models::full`]).
+fn surest(langs: &[usize], mut full: impl FnMut(usize) -> Vec<crate::model::Token>) -> (Vec<crate::model::Token>, Option<usize>) {
+    if let [l] = langs {
+        return (full(*l), Some(*l));
+    }
+    let mut best: Option<(f32, Vec<crate::model::Token>, usize)> = None;
+    for &l in langs {
+        let t = full(l);
+        let sc = if t.is_empty() { -1e9 } else { t.iter().map(|k| k.logp).sum::<f32>() / t.len() as f32 };
+        if best.as_ref().is_none_or(|b| sc > b.0) {
+            best = Some((sc, t, l));
+        }
+    }
+    let (_, t, l) = best.unwrap();
+    let l = if t.is_empty() { None } else { Some(l) };
+    (t, l)
 }
 
 /// Silero VAD on its own (silero_vad.onnx, no recognizer): a recording's [`Speech`] before its pack and language are
@@ -266,7 +276,8 @@ pub struct Options {
     /// always greedy.
     pub beam: usize,
     /// Save CPU in live sessions (for low/mid-range devices): run the end-of-turn head once per pause on a shorter
-    /// window, count its time against the re-decode budget, and space out periodic re-decodes.
+    /// window, count its time against the re-decode budget, and space out periodic re-decodes. The re-decodes keep
+    /// [`Options::beam`].
     pub low_cpu: bool,
 }
 
