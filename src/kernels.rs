@@ -930,6 +930,8 @@ impl Quant {
     fn gemm_as(&self, a: &[f32], m: usize, bias: Option<&[f32]>, wide: bool) -> Vec<f32> {
         let per = if wide { 2 } else { 1 }; // rows of the product per row of `a`
         assert!(m % per == 0 && a.len() >= m / per * self.k);
+        // the kernels read whole panels of it
+        assert!(bias.is_none_or(|b| b.len() >= self.n), "a bias value per output");
         let a = &a[..m / per * self.k];
         let path = path();
         assert!(!wide || !matches!(path, Path::F32 | Path::X86), "16-bit activations: integer kernels only");
@@ -4813,6 +4815,25 @@ mod tests {
                         assert!((g - want).abs() <= 1e-6 * k as f64 + 1e-6, "m{m} n{n} k{k} ({i}, {j}): {g} vs {want}");
                     }
                 }
+            }
+        }
+    }
+
+    /// A bias shorter than the outputs is refused before a kernel reads it: the two-panel kernels load 16 values at once.
+    #[cfg(feature = "std")]
+    #[test]
+    fn short_bias_is_refused() {
+        for lay in [Lay::Pair, Lay::Dot4] {
+            #[cfg(target_arch = "aarch64")]
+            if lay == Lay::Dot4 && !std::arch::is_aarch64_feature_detected!("dotprod") {
+                continue;
+            }
+            let q = Quant::with_layout(64, 64, 64, false, lay, |_, _| 1, |_, _| 1.0);
+            for m in [1, 2, 4] {
+                let a = vec![1f32; m * 64];
+                // the last pair of whole panels starts inside this bias and ends past it
+                let r = std::panic::catch_unwind(|| q.gemm(&a, m, Some(&[0.5; 56])));
+                assert!(r.is_err(), "{lay:?} m{m}: a product with 56 of 64 bias values");
             }
         }
     }
