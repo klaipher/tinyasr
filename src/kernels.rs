@@ -4193,6 +4193,13 @@ mod tests {
         ((*seed >> 33) as f32 / (1u64 << 31) as f32) * 2.0 - 1.0
     }
 
+    /// Whether the pair layout's products run on kernels that fuse each multiply-add, as the other layouts' do: with
+    /// TINYASR_KERNEL=f32 or scalar they round differently, and are not the same bits.
+    #[cfg(target_arch = "aarch64")]
+    fn fused() -> bool {
+        matches!(path(), Path::Neon | Path::Dot | Path::Mmla)
+    }
+
     /// Every integer kernel this CPU has agrees with the f32 product of the dequantized weights (within int8
     /// activation rounding) and with the portable one (to float rounding).
     #[test]
@@ -4325,7 +4332,9 @@ mod tests {
                     let want = pair.gemm(&a, m, Some(&bias));
                     let got = col.gemm4(&a, m, Some(&bias), false);
                     for i in 0..m * n {
-                        assert_eq!(got[i].to_bits(), want[i].to_bits(), "n{n} k{k} g{g} m{m} extreme {extreme} [{i}]: {} vs {}", got[i], want[i]);
+                        // (the f32 path does not quantize the activations: nothing to compare)
+                        let same = if fused() { got[i].to_bits() == want[i].to_bits() } else { path() == Path::F32 || (got[i] - want[i]).abs() <= 1e-5 * (1.0 + want[i].abs()) };
+                        assert!(same, "n{n} k{k} g{g} m{m} extreme {extreme} [{i}]: {} vs {}", got[i], want[i]);
                     }
                 }
             }
@@ -4567,7 +4576,7 @@ mod tests {
                     for got in [run(), enter(Some(&ex), run)] {
                         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
                             // the pair layout rounds the scales of 16-bit activations in the other order
-                            let same = if wide && lay == Lay::Pair { (g - w).abs() <= 1e-5 * (1.0 + w.abs()) } else { g.to_bits() == w.to_bits() };
+                            let same = if (wide || !fused()) && lay == Lay::Pair { (g - w).abs() <= 1e-5 * (1.0 + w.abs()) } else { g.to_bits() == w.to_bits() };
                             assert!(same, "{} m{m} n{n} k{k} g{ng} int4 {int4} wide {wide} [{},{}]: {g} vs {w}", lay.width(), i / n, i % n);
                         }
                     }
@@ -4619,7 +4628,7 @@ mod tests {
                 let (one, three) = (q4.gemm4(&a, m, Some(&bias), false), enter(Some(&ex), || q4.gemm4(&a, m, Some(&bias), false)));
                 assert!(one == three, "sdot m{m} n{n} k{k}");
                 // and the same bits as the pair layout's integer kernels
-                assert!(one == q.gemm(&a, m, Some(&bias)), "sdot vs pair layout m{m} n{n} k{k}");
+                assert!(!fused() || one == q.gemm(&a, m, Some(&bias)), "sdot vs pair layout m{m} n{n} k{k}");
             }
         }
     }
@@ -4850,7 +4859,8 @@ mod tests {
             let bias: Vec<f32> = (0..n).map(|_| rnd(&mut seed)).collect();
             let (got, want) = (q.gemm(&a, m, Some(&bias)), gemm(&a, m, &Packed::from_rows(&dense, n, k), Some(&bias)));
             for (g, w) in got.iter().zip(&want) {
-                if m > 8 {
+                // (Accelerate sums in its own order)
+                if m > 8 && !cfg!(all(feature = "accelerate", target_vendor = "apple")) {
                     assert_eq!(g, w);
                 } else {
                     assert!((g - w).abs() < 1e-5 * (1.0 + w.abs()) * k as f32, "{g} vs {w}");
