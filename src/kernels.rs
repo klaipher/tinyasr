@@ -457,6 +457,65 @@ pub fn log_sum_exp(v: &[f32], m: f32) -> f32 {
     m + e.iter().sum::<f32>().ln()
 }
 
+/// Grouped 1D conv (group size 4) with ReLU for the decoder:
+/// `w` is packed as `(d / 4) * k1 * 16` where for group `g`, tap `k`, input `i in 0..4`, the 4 floats are `o = 4*g + 0..4`.
+/// `rows` is `k1` consecutive rows of length `d`, starting at the desired time offset.
+/// Writes `out[0..d] = relu(sum_{k,i} w[g,k,i,o] * rows[k*d + 4*g + i])`.
+pub fn dec_conv_g4(w: &[f32], rows: &[f32], d: usize, k1: usize, out: &mut [f32]) {
+    assert!(d % 4 == 0 && out.len() >= d && rows.len() >= k1 * d && w.len() >= (d / 4) * k1 * 16);
+    #[cfg(target_arch = "aarch64")]
+    #[allow(unsafe_code)]
+    // SAFETY: NEON is mandatory on aarch64; all slice lengths are asserted above.
+    unsafe {
+        use core::arch::aarch64::*;
+        let zero = vdupq_n_f32(0.0);
+        let ng = d / 4;
+        let wp0 = w.as_ptr();
+        let rp0 = rows.as_ptr();
+        let op = out.as_mut_ptr();
+        for g in 0..ng {
+            let mut acc = zero;
+            let mut wp = wp0.add(g * k1 * 16);
+            let mut rp = rp0.add(g * 4);
+            for _ in 0..k1 {
+                let x = vld1q_f32(rp);
+                let w0 = vld1q_f32(wp);
+                let w1 = vld1q_f32(wp.add(4));
+                let w2 = vld1q_f32(wp.add(8));
+                let w3 = vld1q_f32(wp.add(12));
+                acc = vfmaq_laneq_f32::<0>(acc, w0, x);
+                acc = vfmaq_laneq_f32::<1>(acc, w1, x);
+                acc = vfmaq_laneq_f32::<2>(acc, w2, x);
+                acc = vfmaq_laneq_f32::<3>(acc, w3, x);
+                wp = wp.add(16);
+                rp = rp.add(d);
+            }
+            vst1q_f32(op.add(g * 4), vmaxq_f32(acc, zero));
+        }
+        return;
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let ng = d / 4;
+        for g in 0..ng {
+            let mut acc = [0.0f32; 4];
+            for k in 0..k1 {
+                let x = &rows[k * d + g * 4..k * d + g * 4 + 4];
+                let wb = (g * k1 + k) * 16;
+                for i in 0..4 {
+                    let xi = x[i];
+                    for l in 0..4 {
+                        acc[l] += w[wb + i * 4 + l] * xi;
+                    }
+                }
+            }
+            for l in 0..4 {
+                out[g * 4 + l] = acc[l].max(0.0);
+            }
+        }
+    }
+}
+
 #[inline(always)]
 pub fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + exp(-x))
@@ -3964,6 +4023,22 @@ mod tests {
         }
         sme::TEST_MIN.set(None);
         assert_eq!(done, 4 * shapes.len(), "products on the matrix unit");
+    }
+
+    /// The decoder's grouped convolution against its definition.
+    #[test]
+    fn grouped_conv_matches_the_definition() {
+        let mut seed = 3;
+        for (d, k1) in [(4, 1), (12, 2), (32, 5)] {
+            let w: Vec<f32> = (0..d * k1 * 4).map(|_| rnd(&mut seed)).collect();
+            let rows: Vec<f32> = (0..d * k1).map(|_| rnd(&mut seed)).collect();
+            let mut got = vec![f32::NAN; d];
+            dec_conv_g4(&w, &rows, d, k1, &mut got);
+            for o in 0..d {
+                let sum: f64 = (0..k1).flat_map(|k| (0..4).map(move |i| (k, i))).map(|(k, i)| w[(o / 4 * k1 + k) * 16 + i * 4 + o % 4] as f64 * rows[k * d + o / 4 * 4 + i] as f64).sum();
+                assert!((got[o] as f64 - sum.max(0.0)).abs() < 1e-5, "d{d} k{k1} [{o}]: {} vs {sum}", got[o]);
+            }
+        }
     }
 
     /// Any number of threads gives the same bits (row blocks, column groups, the few-rows paths).

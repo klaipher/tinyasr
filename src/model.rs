@@ -1182,10 +1182,25 @@ enum Emb {
 impl Emb {
     /// The embedding of token `id` (f32).
     fn row(&self, id: u32) -> Vec<f32> {
+        let d = match self {
+            Emb::F32(_, d) | Emb::I8 { d, .. } => *d,
+        };
+        let mut out = vec![0.0; d];
+        self.row_into(id, &mut out);
+        out
+    }
+
+    /// Writes the embedding of token `id` into `out[..d]`.
+    fn row_into(&self, id: u32, out: &mut [f32]) {
         let id = id as usize;
         match self {
-            Emb::F32(v, d) => v[id * d..(id + 1) * d].to_vec(),
-            Emb::I8 { q, s, d } => q[id * d..(id + 1) * d].iter().map(|&c| c as f32 * s[id]).collect(),
+            Emb::F32(v, d) => out[..*d].copy_from_slice(&v[id * d..(id + 1) * d]),
+            Emb::I8 { q, s, d } => {
+                let sc = s[id];
+                for (o, &c) in out[..*d].iter_mut().zip(&q[id * d..(id + 1) * d]) {
+                    *o = c as f32 * sc;
+                }
+            }
         }
     }
 }
@@ -1216,6 +1231,18 @@ impl IhCache {
         }
         self.ids.push(id);
         self.rows.push(row.to_vec());
+    }
+}
+
+/// `c` into the `n` best of `list` (best first; of equals the first one stays before).
+#[inline(always)]
+fn keep_best<T>(list: &mut Vec<T>, n: usize, c: T, key: impl Fn(&T) -> f32) {
+    let k = key(&c);
+    let above = |o: &T| k.total_cmp(&key(o)).is_gt();
+    if list.len() < n || list.last().is_some_and(above) {
+        let at = list.iter().position(above).unwrap_or(list.len());
+        list.insert(at, c);
+        list.truncate(n);
     }
 }
 
@@ -1261,7 +1288,7 @@ pub struct Model {
     /// reaches the joiner at every step and not only the encoder input
     lang_dec: Vec<Vec<f32>>,
     dec_emb: Emb,
-    dec_conv: Vec<f32>, // dim x 4 x k1 (groups of 4 channels)
+    dec_conv: Vec<f32>, // dim x 4 x k1 (groups of 4 channels), as `kernels::dec_conv_g4` reads it
     dec_conv2: Option<DecConv2>,
     dec_dim: usize,
     context: usize,
@@ -1564,7 +1591,16 @@ impl Model {
         } else {
             context
         };
-        let dec_conv = w.vec("decoder.conv.weight", dec_dim * 4 * k1)?;
+        let dec_conv_raw = w.vec("decoder.conv.weight", dec_dim * 4 * k1)?;
+        // as `dec_conv_g4` reads it: per group of 4 channels, tap and input the weights of its 4 outputs
+        let mut dec_conv = vec![0.0f32; dec_conv_raw.len()];
+        for o in 0..dec_dim {
+            for i in 0..4 {
+                for k in 0..k1 {
+                    dec_conv[(o / 4 * k1 + k) * 16 + i * 4 + o % 4] = dec_conv_raw[(o * 4 + i) * k1 + k];
+                }
+            }
+        }
         let dec_conv2 = if dec_conv2_k > 1 {
             let dw_w = w.vec("decoder.conv2_dw.weight", dec_dim * dec_conv2_k)?;
             let dw_b = w.vec("decoder.conv2_dw.bias", dec_dim)?;
@@ -1809,11 +1845,39 @@ impl Model {
             return;
         }
         let d = self.dec_dim;
-        let mut ys: Vec<f32> = Vec::with_capacity(n * d);
-        for (dec, &id) in decs.iter_mut().zip(ids) {
-            dec.ctx.push(id);
-            ys.extend(self.decoder_y(&dec.ctx));
-        }
+        let mut ys: Vec<f32> = if let Some(c2) = &self.dec_conv2 {
+            // its two products once for all hypotheses, not once for each
+            let mut dws = vec![0.0f32; n * d];
+            let mut last_h1s = vec![0.0f32; n * d];
+            for (b, (dec, &id)) in decs.iter_mut().zip(ids).enumerate() {
+                dec.ctx.push(id);
+                self.decoder_conv2_pre(&dec.ctx, c2, &mut dws[b * d..(b + 1) * d], &mut last_h1s[b * d..(b + 1) * d]);
+            }
+            let vg = c2.lin_in.apply(&dws, n);
+            let half = d / 2;
+            let mut mids = vec![0.0f32; n * half];
+            for b in 0..n {
+                let vgr = &vg[b * d..(b + 1) * d];
+                let mr = &mut mids[b * half..(b + 1) * half];
+                for j in 0..half {
+                    let g = vgr[half + j];
+                    mr[j] = vgr[j] * (g * sigmoid(g));
+                }
+            }
+            let res = c2.lin_out.apply(&mids, n);
+            let gate = c2.gate;
+            for o in 0..n * d {
+                last_h1s[o] += gate * res[o];
+            }
+            last_h1s
+        } else {
+            let mut ys = Vec::with_capacity(n * d);
+            for (dec, &id) in decs.iter_mut().zip(ids) {
+                dec.ctx.push(id);
+                ys.extend(self.decoder_y(&dec.ctx));
+            }
+            ys
+        };
         if let Some(l) = &self.lstm {
             let hn = l.hidden;
             let mut hp = Vec::with_capacity(n * hn);
@@ -1908,36 +1972,39 @@ impl Model {
     }
 
 
+    /// Computes the first grouped conv + depthwise conv2 stage of `decoder_y` for one context,
+    /// writing `dw[..d]` and `last_h1[..d]`.
+    fn decoder_conv2_pre(&self, ctx: &[u32], c2: &DecConv2, dw: &mut [f32], last_h1: &mut [f32]) {
+        let d = self.dec_dim;
+        let c = self.context;
+        let k2 = c2.k2;
+        let k1 = c + 1 - k2;
+        let mut rows = vec![0.0f32; c * d];
+        for (idx, &tok) in ctx[ctx.len() - c..].iter().enumerate() {
+            self.dec_emb.row_into(tok, &mut rows[idx * d..(idx + 1) * d]);
+        }
+        let mut h1 = vec![0.0f32; k2 * d];
+        for t in 0..k2 {
+            crate::kernels::dec_conv_g4(&self.dec_conv, &rows[t * d..(t + k1) * d], d, k1, &mut h1[t * d..(t + 1) * d]);
+        }
+        for o in 0..d {
+            let mut a = c2.dw_b[o];
+            for t in 0..k2 {
+                a += c2.dw_w[o * k2 + t] * h1[t * d + o];
+            }
+            dw[o] = a;
+        }
+        last_h1.copy_from_slice(&h1[(k2 - 1) * d..k2 * d]);
+    }
+
     /// Decoder output before the joiner's projection (dec_dim), for the last `context` tokens of `ctx`.
     fn decoder_y(&self, ctx: &[u32]) -> Vec<f32> {
         let d = self.dec_dim;
         let c = self.context;
-        let rows: Vec<Vec<f32>> = ctx[ctx.len() - c..].iter().map(|&tok| self.dec_emb.row(tok)).collect();
         if let Some(c2) = &self.dec_conv2 {
-            let k2 = c2.k2;
-            let k1 = c + 1 - k2;
-            let mut h1 = vec![0.0f32; k2 * d];
-            for t in 0..k2 {
-                let h1_t = &mut h1[t * d..(t + 1) * d];
-                for o in 0..d {
-                    let g = o / 4;
-                    let mut a = 0.0;
-                    for i in 0..4 {
-                        for k in 0..k1 {
-                            a += self.dec_conv[(o * 4 + i) * k1 + k] * rows[t + k][g * 4 + i];
-                        }
-                    }
-                    h1_t[o] = a.max(0.0);
-                }
-            }
             let mut dw = vec![0.0f32; d];
-            for o in 0..d {
-                let mut a = c2.dw_b[o];
-                for t in 0..k2 {
-                    a += c2.dw_w[o * k2 + t] * h1[t * d + o];
-                }
-                dw[o] = a;
-            }
+            let mut y = vec![0.0f32; d];
+            self.decoder_conv2_pre(ctx, c2, &mut dw, &mut y);
             let vg = c2.lin_in.apply(&dw, 1);
             let half = d / 2;
             let mut mid = vec![0.0f32; half];
@@ -1946,24 +2013,17 @@ impl Model {
                 mid[j] = vg[j] * (g * sigmoid(g));
             }
             let res = c2.lin_out.apply(&mid, 1);
-            let last_h1 = &h1[(k2 - 1) * d..k2 * d];
-            let mut y = vec![0.0f32; d];
             for o in 0..d {
-                y[o] = last_h1[o] + c2.gate * res[o];
+                y[o] += c2.gate * res[o];
             }
             return y;
         }
-        let mut y = vec![0.0; d];
-        for o in 0..d {
-            let g = o / 4;
-            let mut a = 0.0;
-            for i in 0..4 {
-                for (k, row) in rows.iter().enumerate() {
-                    a += self.dec_conv[(o * 4 + i) * c + k] * row[g * 4 + i];
-                }
-            }
-            y[o] = a.max(0.0);
+        let mut rows = vec![0.0f32; c * d];
+        for (idx, &tok) in ctx[ctx.len() - c..].iter().enumerate() {
+            self.dec_emb.row_into(tok, &mut rows[idx * d..(idx + 1) * d]);
         }
+        let mut y = vec![0.0; d];
+        crate::kernels::dec_conv_g4(&self.dec_conv, &rows, d, c, &mut y);
         y
     }
 
@@ -2007,8 +2067,9 @@ impl Model {
         let ep = self.joiner.enc.apply(enc, t);
         let mut ihc = IhCache::default();
         let (out, ids) = &self.joiner.out[lang];
+        let mut cand: Vec<(f32, usize, usize, f32)> = Vec::with_capacity(beam + 1); // the best: (score, hyp, output index, token logp)
         for i in 0..t {
-            let mut cand: Vec<(f32, usize, usize, f32)> = Vec::new(); // (score, hyp, output index, token logp)
+            cand.clear();
             let nh = hyps.len();
             let hrows = self.joint_rows(&ep, i, &hyps.iter().map(|h| &h.dec).collect::<Vec<_>>());
             let lg = out.apply(&hrows, nh);
@@ -2018,13 +2079,10 @@ impl Model {
                 let m = logit.iter().cloned().fold(f32::MIN, f32::max);
                 let lse = crate::kernels::log_sum_exp(logit, m);
                 for (k, &v) in logit.iter().enumerate() {
-                    cand.push((hy.logp + v - lse, hi, k, v - lse));
+                    keep_best(&mut cand, beam, (hy.logp + v - lse, hi, k, v - lse), |c| c.0);
                 }
             }
-            let n = beam.min(cand.len());
-            cand.select_nth_unstable_by(n - 1, |a, b| b.0.total_cmp(&a.0));
-            cand.truncate(n);
-            let mut next: Vec<Hyp> = Vec::with_capacity(n);
+            let mut next: Vec<Hyp> = Vec::with_capacity(cand.len());
             for &(score, hi, k, lp) in &cand {
                 let id = ids[k];
                 let mut hy = hyps[hi].clone();
@@ -2065,11 +2123,13 @@ impl Model {
         let ep = crate::prof::time(crate::prof::TDT_ENC, || self.joiner.enc.apply(enc, t));
         let mut ihc = IhCache::default();
         let (out, ids) = &self.joiner.out[lang];
-        let lsm = |v: &[f32]| {
+        let lsm = |v: &[f32], out: &mut Vec<f32>| {
             let m = v.iter().cloned().fold(f32::MIN, f32::max);
             let lse = crate::kernels::log_sum_exp(v, m);
-            v.iter().map(|x| x - lse).collect::<Vec<f32>>()
+            out.clear();
+            out.extend(v.iter().map(|x| x - lse));
         };
+        let (mut lt, mut ld) = (Vec::new(), Vec::new());
         let same = |a: &TdtHyp, b: &TdtHyp| a.toks.len() == b.toks.len() && a.toks.iter().rev().zip(b.toks.iter().rev()).all(|(x, y)| x.id == y.id);
         // merge `hy` into `list` (log-add on equal text)
         let push = |list: &mut Vec<TdtHyp>, hy: TdtHyp| {
@@ -2086,6 +2146,7 @@ impl Model {
             return Vec::new();
         }
         buckets[0] = vec![TdtHyp { dec: alloc::sync::Arc::new(Decoding::new(self, lang)), logp: 0.0, toks: Vec::new(), pending: false }];
+        let mut cand: Vec<(f32, f32, usize, usize)> = Vec::with_capacity(beam + 1);
         // decoder states of texts advanced in the last `max_dur` frames: (frame, the text's ids, the state)
         let mut memo: Vec<(usize, Vec<u32>, alloc::sync::Arc<Decoding>)> = Vec::new();
         let max_dur = dur.n().saturating_sub(1);
@@ -2125,10 +2186,10 @@ impl Model {
                 let choice = crate::prof::start();
                 let (vn, dn) = (lgall.len() / nh, ldall.len() / nh);
                 for (hi, hy) in cur.iter().enumerate() {
-                    let lt = lsm(&lgall[hi * vn..(hi + 1) * vn]);
-                    let ld = lsm(&ldall[hi * dn..(hi + 1) * dn]);
-                    // this hypothesis' best `beam` (token, duration) pairs
-                    let mut cand: Vec<(f32, usize, usize)> = Vec::new();
+                    lsm(&lgall[hi * vn..(hi + 1) * vn], &mut lt);
+                    lsm(&ldall[hi * dn..(hi + 1) * dn], &mut ld);
+                    // this hypothesis' best `beam` (token, duration) pairs, compared with the bonus
+                    cand.clear();
                     // its kk best tokens, best first (one pass; the first index on equal scores)
                     let kk = beam.min(lt.len()).min(16);
                     let mut top = [(f32::MIN, 0usize); 16];
@@ -2152,13 +2213,11 @@ impl Model {
                             if ids[k] == 0 && d == 0 {
                                 continue;
                             }
-                            cand.push((hy.logp + lt[k] + l, k, d));
+                            let score = hy.logp + lt[k] + l;
+                            keep_best(&mut cand, beam, (score + if ids[k] != 0 { bonus } else { 0.0 }, score, k, d), |c| c.0);
                         }
                     }
-                    let n = beam.min(cand.len());
-                    let crank = |c: &(f32, usize, usize)| c.0 + if ids[c.1] != 0 { bonus } else { 0.0 };
-                    cand.select_nth_unstable_by(n - 1, |a, b| crank(b).total_cmp(&crank(a)));
-                    for &(score, k, d) in &cand[..n] {
+                    for &(_, score, k, d) in &cand {
                         let id = ids[k];
                         let mut nh = hy.clone();
                         nh.logp = score;
