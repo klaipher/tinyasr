@@ -11,6 +11,12 @@ one code commit is left, our Accelerate commit (3 files, +108/-3, checked 2026-1
 (`scripts/build-on-device-speech.sh`); Android `TMessagesProj/jni/tinyasr` (`prebuild/build_rust_bundle.sh`). Manifest:
 `shared-libraries.json` in klaipher/nanogram-deps (`kind: fork`, branch `nanogram`).
 
+### Kernels over checked tables (2026-12-30)
+- What: the SIMD kernels are safe `target_feature` functions that load arrays from tables checked once; raw pointers are left
+  only in the C interface and in `asm`. Same results bit for bit.
+- Where: the kernel modules, `src/ffi.rs`.
+- Upstream: yes, but a merge that changes a kernel needs the new form taken by hand; compare the output hashes.
+
 ### Sizes behind a zero, setters without sessions (2026-12-30)
 - What: `Tensors::parse` checks the product of the sizes that are not 0 (test `sizes_behind_a_zero_are_checked`); the header
   and SAFETY comments of the three setters ask that no session or file of the models exists, as they take them exclusively.

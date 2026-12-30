@@ -11,6 +11,9 @@ head commit when the app repositories pin them. Commits that change only these t
 
 ## Unreleased
 
+- 2026-12-30: the ARM64, x86-64, ARMv7 and wasm kernels are safe `target_feature` functions over tables whose bounds are
+  checked once, with array loads instead of raw pointers (1288d58, f807a13, 758129d). Same results bit for bit; speed on an
+  M4 within 1% or better (`sum_diff_sq` -85%). Output buffers of the C API may be uninitialised memory (c5c8818).
 - 2026-12-30: `unsafe_code` is forbidden in the pure modules; integer arithmetic is denied in the readers of model
   files, which now check or saturate. Output slices of the C API come from one checked helper, and four unchecked
   indexings in the x86 kernels are iterators. Same output.
