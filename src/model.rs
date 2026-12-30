@@ -214,6 +214,10 @@ impl<'a> Tensors<'a> {
             let nd = r.u8()? as usize;
             let dims = (0..nd).map(|_| r.u32()).collect::<R<Vec<_>>>()?;
             let n = dims.iter().try_fold(1usize, |a, &d| a.checked_mul(d)).ok_or(BAD)?;
+            // a size of 0 hides the others from `n`, but the shape checks multiply some of them without it
+            if n == 0 && dims.iter().filter(|&&d| d != 0).try_fold(1usize, |a, &d| a.checked_mul(d)).is_none() {
+                return Err(BAD);
+            }
             if !integer {
                 r.align4();
                 let raw = r.take(n.checked_mul(4).ok_or(BAD)?)?;
@@ -2708,6 +2712,30 @@ mod tests {
         bad.extend_from_slice(&0u32.to_le_bytes()); // tensors
         bad.extend_from_slice(&0u32.to_le_bytes()); // pieces
         assert!(Model::from_bytes(&bad).is_err());
+    }
+
+    /// A tensor of no values whose other sizes do not fit in usize together: an error, not an overflow in the shape checks.
+    #[test]
+    fn sizes_behind_a_zero_are_checked() {
+        let file = |dims: &[u32]| {
+            let mut b = b"TZF1".to_vec();
+            b.extend_from_slice(&0u32.to_le_bytes()); // settings
+            b.extend_from_slice(&1u32.to_le_bytes()); // tensors
+            b.extend_from_slice(&8u16.to_le_bytes());
+            b.extend_from_slice(b"x.weight");
+            b.push(dims.len() as u8);
+            dims.iter().for_each(|d| b.extend_from_slice(&d.to_le_bytes()));
+            b.resize(b.len().next_multiple_of(4), 0);
+            b.extend_from_slice(&0u32.to_le_bytes()); // pieces
+            b
+        };
+        for dims in [&[0, u32::MAX, u32::MAX, u32::MAX][..], &[1, u32::MAX, u32::MAX, u32::MAX, 0]] {
+            assert_eq!(Tensors::parse(&file(dims)).err(), Some(BAD), "{dims:?}");
+        }
+        // small sizes next to a zero stay what they were: read, and refused by the shape checks
+        let b = file(&[0, 3, 5]);
+        let mut w = Tensors::parse(&b).unwrap();
+        assert_eq!(w.linear("x", false, None, 15).err(), Some(SHAPE));
     }
 }
 
