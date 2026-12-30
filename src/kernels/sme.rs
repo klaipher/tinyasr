@@ -42,6 +42,7 @@ std::thread_local! {
 }
 
 /// `kernels::matrix_unit`.
+#[cfg_attr(not(feature = "c-api"), allow(dead_code))]
 pub(super) fn state(set: Option<bool>) -> i32 {
     if let Some(on) = set {
         set_enabled(on);
@@ -60,6 +61,7 @@ pub fn products() -> usize {
     USED.get()
 }
 
+#[cfg_attr(not(feature = "c-api"), allow(dead_code))]
 pub fn set_enabled(on: bool) {
     ENABLED.store(on, Ordering::Relaxed);
 }

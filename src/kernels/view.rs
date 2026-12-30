@@ -3,7 +3,7 @@
 //! `Table` checks the whole walk once, when it is made; the rows, groups and blocks taken from it are then compared
 //! with its counts only, and in a loop over these counts the compiler drops the comparisons.
 #![allow(unsafe_code)]
-#![cfg_attr(not(target_arch = "aarch64"), allow(dead_code))] // each target has its own kernels
+#![cfg_attr(not(any(target_arch = "aarch64", target_arch = "x86_64")), allow(dead_code))] // each target has its own kernels
 
 use core::marker::PhantomData;
 
