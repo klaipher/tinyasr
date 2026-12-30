@@ -379,7 +379,9 @@ mod imp {
             };
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 // SAFETY: the job is valid until this worker reports back below (`Pool::run`).
-                let (f, next) = unsafe { (&*job.f, &*job.next) };
+                let f = unsafe { &*job.f };
+                // SAFETY: as above.
+                let next = unsafe { &*job.next };
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= job.n {

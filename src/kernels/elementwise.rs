@@ -18,16 +18,19 @@ mod neon {
     // SAFETY (all of them): NEON is mandatory on aarch64; `load` and `store` take 16 values behind the pointer.
     #[inline(always)]
     pub unsafe fn load(p: *const f32) -> V {
+        // SAFETY: the caller's: 16 values behind p.
         unsafe { [vld1q_f32(p), vld1q_f32(p.add(4)), vld1q_f32(p.add(8)), vld1q_f32(p.add(12))] }
     }
 
     #[inline(always)]
     pub unsafe fn store(p: *mut f32, v: V) {
+        // SAFETY: the caller's: room for 16 values behind p.
         unsafe { (0..4).for_each(|i| vst1q_f32(p.add(4 * i), v[i])) }
     }
 
     #[inline(always)]
     pub fn all(v: f32) -> float32x4_t {
+        // SAFETY: NEON is mandatory on aarch64.
         unsafe { vdupq_n_f32(v) }
     }
 
@@ -38,6 +41,7 @@ mod neon {
         for k in rest {
             let k = all(k);
             for i in 0..4 {
+                // SAFETY: NEON is mandatory on aarch64; arithmetic only.
                 p[i] = unsafe { vfmaq_f32(k, p[i], x[i]) };
             }
         }
@@ -47,6 +51,7 @@ mod neon {
     /// e^x for x <= 0, as `exp`: 2^i 2^f.
     #[inline(always)]
     pub fn exp_neg(x: V) -> V {
+        // SAFETY: NEON is mandatory on aarch64; arithmetic only.
         unsafe {
             let t: V = core::array::from_fn(|i| vmaxq_f32(vmulq_f32(x[i], all(core::f32::consts::LOG2_E)), all(-126.0)));
             pow2(t)
@@ -55,7 +60,9 @@ mod neon {
 
     /// 2^t for t in -126..=126.
     #[inline(always)]
+    #[allow(clippy::approx_constant)] // polynomial coefficients, not ln 2
     pub fn pow2(t: V) -> V {
+        // SAFETY: NEON is mandatory on aarch64; arithmetic only.
         unsafe {
             let n: V = core::array::from_fn(|i| vrndmq_f32(t[i]));
             let p = poly(core::array::from_fn(|i| vsubq_f32(t[i], n[i])), 0.001_333_355, [0.009_618_129, 0.055_504_11, 0.240_226_5, 0.693_147_2, 1.0]);

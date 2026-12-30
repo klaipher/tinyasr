@@ -10,6 +10,7 @@ pub(crate) use libm_shim::{F32Ext, F64Ext};
 mod libm_shim {
     #![allow(unsafe_code)]
 
+    // SAFETY: libm's functions under their own C signatures.
     unsafe extern "C" {
         fn sqrtf(x: f32) -> f32;
         fn floorf(x: f32) -> f32;
@@ -38,27 +39,36 @@ mod libm_shim {
     impl F32Ext for f32 {
         #[inline]
         fn sqrt(self) -> Self {
+            // SAFETY: libm functions of numbers: any values, no memory.
             unsafe { sqrtf(self) }
         }
         #[inline]
         fn floor(self) -> Self {
+            // SAFETY: libm functions of numbers: any values, no memory.
             unsafe { floorf(self) }
         }
         #[inline]
         fn round(self) -> Self {
+            // SAFETY: libm functions of numbers: any values, no memory.
             unsafe { roundf(self) }
         }
         #[inline]
         fn ln(self) -> Self {
+            // SAFETY: libm functions of numbers: any values, no memory.
             unsafe { logf(self) }
         }
         #[inline]
         fn atan(self) -> Self {
+            // SAFETY: libm functions of numbers: any values, no memory.
             unsafe { atanf(self) }
         }
         #[inline]
         fn sin_cos(self) -> (f32, f32) {
-            unsafe { (sinf(self), cosf(self)) }
+            // SAFETY: libm functions of numbers: any values, no memory.
+            let sin = unsafe { sinf(self) };
+            // SAFETY: as above.
+            let cos = unsafe { cosf(self) };
+            (sin, cos)
         }
     }
 
@@ -73,18 +83,23 @@ mod libm_shim {
 
     impl F64Ext for f64 {
         fn sin(self) -> Self {
+            // SAFETY: libm functions of numbers: any values, no memory.
             unsafe { sin(self) }
         }
         fn cos(self) -> Self {
+            // SAFETY: libm functions of numbers: any values, no memory.
             unsafe { cos(self) }
         }
         fn ln(self) -> Self {
+            // SAFETY: libm functions of numbers: any values, no memory.
             unsafe { log(self) }
         }
         fn powf(self, y: Self) -> Self {
+            // SAFETY: libm functions of numbers: any values, no memory.
             unsafe { pow(self, y) }
         }
         fn round(self) -> Self {
+            // SAFETY: libm functions of numbers: any values, no memory.
             unsafe { round(self) }
         }
     }
