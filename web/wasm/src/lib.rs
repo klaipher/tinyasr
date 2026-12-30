@@ -16,6 +16,7 @@ pub extern "C" fn tinyasr_alloc(n: usize) -> *mut u8 {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_dealloc(p: *mut u8, n: usize) {
     let l = core::alloc::Layout::from_size_align(n.max(1), 16).unwrap();
+    // SAFETY: `p` came from tinyasr_alloc(n), which used this layout (this function's `# Safety`).
     unsafe { std::alloc::dealloc(p, l) }
 }
 
@@ -72,6 +73,7 @@ mod threads {
     pub unsafe extern "C" fn tinyasr_web_task(task: usize, ctx: *mut c_void, i: usize) {
         // SAFETY: task is the table index of a Task (above).
         let task: Task = unsafe { core::mem::transmute::<usize, Task>(task) };
+        // SAFETY: `ctx` belongs to the parallel_for that has not returned, and `i` is one of its indices.
         unsafe { task(ctx, i) }
     }
 }
