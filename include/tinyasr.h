@@ -65,8 +65,9 @@ tinyasr_models *TINYASR_NULLABLE tinyasr_load(const uint8_t *TINYASR_NULLABLE TI
                                const uint8_t *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(vad_len) vad, size_t vad_len,
                                char *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(err_len) err, size_t err_len);
 /* Optional paragraph / line-break model (.tpar, uncompressed, copied). Call after tinyasr_load while no session or
- * file is running; NULL disables paragraphing. When loaded, both live sessions and file transcriptions insert "\n" or
- * "\n\n" words (with join=true) at line and paragraph boundaries. Returns 1 on success, 0 on failure (reason in err). */
+ * file of the models exists, not even an idle one; NULL disables paragraphing. When loaded, both live sessions and
+ * file transcriptions insert "\n" or "\n\n" words (with join=true) at line and paragraph boundaries. Returns 1 on
+ * success, 0 on failure (reason in err). */
 int tinyasr_set_para(tinyasr_models *TINYASR_NULLABLE m, const uint8_t *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(para_len) para, size_t para_len,
                      char *TINYASR_NULLABLE TINYASR_NOESCAPE TINYASR_COUNTED_BY_OR_NULL(err_len) err, size_t err_len);
 void tinyasr_free(tinyasr_models *TINYASR_NULLABLE m);
@@ -78,8 +79,8 @@ const char *TINYASR_NULLABLE tinyasr_lang(const tinyasr_models *TINYASR_NULLABLE
 
 /* Threads. By default every call runs on the thread that makes it. The bigger steps of a pass (matrix products,
  * attention heads, row blocks of a layer) can be split over more threads instead, with the same results to the bit for
- * any number of threads. Two ways, set on the models while no session or file of them is running (simplest: right
- * after tinyasr_load):
+ * any number of threads. Two ways, set on the models while no session or file of them exists, not even an idle one
+ * (simplest: right after tinyasr_load):
  *
  * tinyasr_set_threads(m, n): the library's own n - 1 extra threads (n = 0, 1: none). They start on the first parallel
  *   step, from the thread that makes that call, and inherit its CPU affinity (Linux, Android): pin that thread to the

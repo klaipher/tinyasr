@@ -219,7 +219,7 @@ pub unsafe extern "C" fn tinyasr_set_para(
     err: *mut c_char,
     err_len: usize,
 ) -> i32 {
-    // SAFETY: m is null or came from tinyasr_load, and no session or file uses it at the moment.
+    // SAFETY: m is null or came from tinyasr_load, and no session or file of it exists (tinyasr.h), so this is the only reference.
     let Some(m) = (unsafe { m.as_mut() }) else {
         return 0;
     };
@@ -247,7 +247,7 @@ pub unsafe extern "C" fn tinyasr_free(m: *mut Models) {
 /// Run the bigger steps on up to `threads` threads (0, 1: only the calling one). See `Models::set_threads`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_set_threads(m: *mut Models, threads: u32) {
-    // SAFETY: m is null or came from tinyasr_load, and no session or file uses it at the moment.
+    // SAFETY: m is null or came from tinyasr_load, and no session or file of it exists (tinyasr.h), so this is the only reference.
     #[cfg(feature = "std")]
     if let Some(m) = unsafe { m.as_mut() } {
         m.set_threads(threads as usize);
@@ -299,7 +299,7 @@ fn host_parallel_for(f: ParallelFor, user: *mut core::ffi::c_void) -> impl Fn(us
 /// Run the bigger steps through the host's parallel-for (`threads`: how many it runs at once); NULL: one thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn tinyasr_set_parallel_for(m: *mut Models, f: Option<ParallelFor>, user: *mut core::ffi::c_void, threads: u32) {
-    // SAFETY: m is null or came from tinyasr_load, and no session or file uses it at the moment.
+    // SAFETY: m is null or came from tinyasr_load, and no session or file of it exists (tinyasr.h), so this is the only reference.
     #[cfg(feature = "std")]
     if let Some(m) = unsafe { m.as_mut() } {
         let Some(f) = f else {
