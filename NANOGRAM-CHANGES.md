@@ -11,6 +11,13 @@ one code commit is left, our Accelerate commit (3 files, +108/-3, checked 2026-1
 (`scripts/build-on-device-speech.sh`); Android `TMessagesProj/jni/tinyasr` (`prebuild/build_rust_bundle.sh`). Manifest:
 `shared-libraries.json` in klaipher/nanogram-deps (`kind: fork`, branch `nanogram`).
 
+### C API argument checks and unsafe lints (2026-12-30)
+- What: misaligned pointers and impossible lengths are refused (test `bad_arrays_are_refused*`); `unsafe_op_in_unsafe_fn`,
+  `clippy::undocumented_unsafe_blocks` and `clippy::multiple_unsafe_ops_per_block` at deny outside tests.
+- Release overflow checks stay off: a file pass takes 19% and a live session 28% more instructions with them (M4).
+- Where: `src/ffi.rs`, `src/lib.rs`, the kernel and runtime modules.
+- Upstream: yes, each commit stands alone.
+
 ### The C header states buffer lengths and lifetimes (2026-12-29)
 
 Annotations for Clang and the Swift importer (`counted_by`, `noescape`, nullability), empty for other compilers; no code or ABI change. A host in Swift gets

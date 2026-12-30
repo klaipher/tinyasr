@@ -11,6 +11,9 @@ head commit when the app repositories pin them. Commits that change only these t
 
 ## Unreleased
 
+- 2026-12-30: the C API refuses a pointer that is misaligned or a length no array can have, instead of building a slice
+  from it (5cf1422). Every unsafe block says why it holds, one operation a block, under denied lints (66f8a8a). Same output.
+  Release overflow checks stay off: 19 to 28% more instructions with them (M4).
 - 2026-12-29, r1230: the C header says how long each buffer is, which pointers may be NULL and which are not kept after the
   call (`counted_by`, nullability, `noescape`, for Clang only; nothing for other compilers). Swift 6.4 then offers bounds-checked
   `Span` calls. No code or ABI change.
