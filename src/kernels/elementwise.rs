@@ -10,80 +10,62 @@ use super::{ln, map, sigmoid};
 
 #[cfg(target_arch = "aarch64")]
 mod neon {
+    pub use super::super::reg::{f32x16 as load, put_f32x16 as store};
     use core::arch::aarch64::*;
 
     /// 16 values.
     pub type V = [float32x4_t; 4];
 
-    // SAFETY (all of them): NEON is mandatory on aarch64; `load` and `store` take 16 values behind the pointer.
-    #[inline(always)]
-    pub unsafe fn load(p: *const f32) -> V {
-        // SAFETY: the caller's: 16 values behind p.
-        unsafe { [vld1q_f32(p), vld1q_f32(p.add(4)), vld1q_f32(p.add(8)), vld1q_f32(p.add(12))] }
-    }
-
-    #[inline(always)]
-    pub unsafe fn store(p: *mut f32, v: V) {
-        // SAFETY: the caller's: room for 16 values behind p.
-        unsafe { (0..4).for_each(|i| vst1q_f32(p.add(4 * i), v[i])) }
-    }
-
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     pub fn all(v: f32) -> float32x4_t {
-        // SAFETY: NEON is mandatory on aarch64.
-        unsafe { vdupq_n_f32(v) }
+        vdupq_n_f32(v)
     }
 
     /// c[0] + x (c[1] + x (c[2] + ...)): the last coefficient first.
-    #[inline(always)]
-    pub fn poly<const N: usize>(x: V, top: f32, rest: [f32; N]) -> V {
+    #[inline]
+    #[target_feature(enable = "neon")]
+    pub fn poly<const N: usize>(x: V, top: f32, rest: &'static [f32; N]) -> V {
         let mut p = [all(top); 4];
         for k in rest {
-            let k = all(k);
+            let k = all(*k);
             for i in 0..4 {
-                // SAFETY: NEON is mandatory on aarch64; arithmetic only.
-                p[i] = unsafe { vfmaq_f32(k, p[i], x[i]) };
+                p[i] = vfmaq_f32(k, p[i], x[i]);
             }
         }
         p
     }
 
     /// e^x for x <= 0, as `exp`: 2^i 2^f.
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     pub fn exp_neg(x: V) -> V {
-        // SAFETY: NEON is mandatory on aarch64; arithmetic only.
-        unsafe {
-            let t: V = core::array::from_fn(|i| vmaxq_f32(vmulq_f32(x[i], all(core::f32::consts::LOG2_E)), all(-126.0)));
-            pow2(t)
-        }
+        pow2(core::array::from_fn(|i| vmaxq_f32(vmulq_f32(x[i], all(core::f32::consts::LOG2_E)), all(-126.0))))
     }
 
     /// 2^t for t in -126..=126.
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     #[allow(clippy::approx_constant)] // polynomial coefficients, not ln 2
     pub fn pow2(t: V) -> V {
-        // SAFETY: NEON is mandatory on aarch64; arithmetic only.
-        unsafe {
-            let n: V = core::array::from_fn(|i| vrndmq_f32(t[i]));
-            let p = poly(core::array::from_fn(|i| vsubq_f32(t[i], n[i])), 0.001_333_355, [0.009_618_129, 0.055_504_11, 0.240_226_5, 0.693_147_2, 1.0]);
-            core::array::from_fn(|i| vmulq_f32(vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(n[i]), vdupq_n_s32(127)))), p[i]))
-        }
+        let n: V = core::array::from_fn(|i| vrndmq_f32(t[i]));
+        let p = poly(core::array::from_fn(|i| vsubq_f32(t[i], n[i])), 0.001_333_355, &[0.009_618_129, 0.055_504_11, 0.240_226_5, 0.693_147_2, 1.0]);
+        core::array::from_fn(|i| vmulq_f32(vreinterpretq_f32_s32(vshlq_n_s32::<23>(vaddq_s32(vcvtq_s32_f32(n[i]), vdupq_n_s32(127)))), p[i]))
     }
 
     /// `f` over all of x, 16 values at a time, the last ones in a block padded with zeros.
-    #[inline(always)]
+    #[inline]
+    #[target_feature(enable = "neon")]
     pub fn blocks(x: &mut [f32], f: impl Fn(V) -> V) {
-        let mut it = x.chunks_exact_mut(16);
-        for c in &mut it {
-            // SAFETY: c holds 16 values.
-            unsafe { store(c.as_mut_ptr(), f(load(c.as_ptr()))) }
+        let (whole, rest) = x.as_chunks_mut::<16>();
+        for c in whole {
+            store(c, &f(load(c)));
         }
-        let rest = it.into_remainder();
         if !rest.is_empty() {
             let mut b = [0f32; 16];
             b[..rest.len()].copy_from_slice(rest);
-            // SAFETY: b holds 16 values.
-            unsafe { store(b.as_mut_ptr(), f(load(b.as_ptr()))) }
+            let v = f(load(&b));
+            store(&mut b, &v);
             rest.copy_from_slice(&b[..rest.len()]);
         }
     }
@@ -98,17 +80,21 @@ pub fn swoosh(x: &mut [f32], a: f32, b: f32, shift: f32, c: f32) {
     {
         use core::arch::aarch64::*;
         use neon::{V, all, blocks, exp_neg, poly};
-        // SAFETY: NEON is mandatory on aarch64; arithmetic only.
-        blocks(x, |v| unsafe {
-            let y: V = core::array::from_fn(|i| vfmaq_f32(all(-shift), v[i], all(b)));
-            let e = exp_neg(core::array::from_fn(|i| vnegq_f32(vabsq_f32(y[i]))));
-            // ln(1 + e) for e in (0, 1]: e q(e), q of degree 7 (near-minimax fit, abs. err ~1e-7 with the rounding)
-            let q = poly(e, -0.006_452_612_6, [0.036_084_52, -0.095_322_49, 0.167_647_85, -0.240_730_76, 0.331_798_26, -0.499_874_06, 0.999_996_4]);
-            core::array::from_fn(|i| {
-                let sp = vfmaq_f32(vmaxq_f32(y[i], all(0.0)), e[i], q[i]);
-                vfmsq_f32(vfmaq_f32(all(-c), all(a), sp), all(0.08), v[i])
-            })
-        });
+        #[target_feature(enable = "neon")]
+        fn run(x: &mut [f32], a: f32, b: f32, shift: f32, c: f32) {
+            blocks(x, |v| {
+                let y: V = core::array::from_fn(|i| vfmaq_f32(all(-shift), v[i], all(b)));
+                let e = exp_neg(core::array::from_fn(|i| vnegq_f32(vabsq_f32(y[i]))));
+                // ln(1 + e) for e in (0, 1]: e q(e), q of degree 7 (near-minimax fit, abs. err ~1e-7 with the rounding)
+                let q = poly(e, -0.006_452_612_6, &[0.036_084_52, -0.095_322_49, 0.167_647_85, -0.240_730_76, 0.331_798_26, -0.499_874_06, 0.999_996_4]);
+                core::array::from_fn(|i| {
+                    let sp = vfmaq_f32(vmaxq_f32(y[i], all(0.0)), e[i], q[i]);
+                    vfmsq_f32(vfmaq_f32(all(-c), all(a), sp), all(0.08), v[i])
+                })
+            });
+        }
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { run(x, a, b, shift, c) }
     }
     #[cfg(not(target_arch = "aarch64"))]
     map(x, |v| {
@@ -133,12 +119,16 @@ fn logistic(x: &mut [f32], times_x: bool) {
     {
         use core::arch::aarch64::*;
         use neon::{V, all, blocks, pow2};
-        // SAFETY: NEON is mandatory on aarch64; arithmetic only.
-        blocks(x, |v| unsafe {
-            let t: V = core::array::from_fn(|i| vmaxq_f32(vminq_f32(vmulq_f32(v[i], all(-core::f32::consts::LOG2_E)), all(126.0)), all(-126.0)));
-            let e = pow2(t);
-            core::array::from_fn(|i| vdivq_f32(if times_x { v[i] } else { all(1.0) }, vaddq_f32(all(1.0), e[i])))
-        });
+        #[target_feature(enable = "neon")]
+        fn run(x: &mut [f32], times_x: bool) {
+            blocks(x, |v| {
+                let t: V = core::array::from_fn(|i| vmaxq_f32(vminq_f32(vmulq_f32(v[i], all(-core::f32::consts::LOG2_E)), all(126.0)), all(-126.0)));
+                let e = pow2(t);
+                core::array::from_fn(|i| vdivq_f32(if times_x { v[i] } else { all(1.0) }, vaddq_f32(all(1.0), e[i])))
+            });
+        }
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { run(x, times_x) }
     }
     #[cfg(not(target_arch = "aarch64"))]
     if times_x { map(x, |v| v * sigmoid(v)) } else { map(x, sigmoid) }
@@ -151,31 +141,32 @@ pub fn softmax(x: &mut [f32]) {
     let sum = {
         use core::arch::aarch64::*;
         use neon::{V, all, exp_neg, load, store};
-        // SAFETY: NEON is mandatory on aarch64; every load and store is a whole block of 16 values of x.
-        unsafe {
+        /// e^(x - max) in place; their sum.
+        #[target_feature(enable = "neon")]
+        fn run(x: &mut [f32]) -> f32 {
+            let (whole, rest) = x.as_chunks_mut::<16>();
             let mut m = [all(f32::MIN); 4];
-            let it = x.chunks_exact(16);
-            let mut max = it.remainder().iter().copied().fold(f32::MIN, f32::max);
-            for c in it {
-                let v = load(c.as_ptr());
+            for c in whole.iter() {
+                let v = load(c);
                 m = core::array::from_fn(|i| vmaxq_f32(m[i], v[i]));
             }
-            max = max.max(vmaxvq_f32(vmaxq_f32(vmaxq_f32(m[0], m[1]), vmaxq_f32(m[2], m[3]))));
+            let max = rest.iter().copied().fold(f32::MIN, f32::max).max(vmaxvq_f32(vmaxq_f32(vmaxq_f32(m[0], m[1]), vmaxq_f32(m[2], m[3]))));
             let mut s: V = [all(0.0); 4];
-            let mut it = x.chunks_exact_mut(16);
-            for c in &mut it {
-                let v = load(c.as_ptr());
+            for c in whole {
+                let v = load(c);
                 let e = exp_neg(core::array::from_fn(|i| vsubq_f32(v[i], all(max))));
-                store(c.as_mut_ptr(), e);
+                store(c, &e);
                 s = core::array::from_fn(|i| vaddq_f32(s[i], e[i]));
             }
             let mut sum = vaddvq_f32(vaddq_f32(vaddq_f32(s[0], s[1]), vaddq_f32(s[2], s[3])));
-            for v in it.into_remainder() {
+            for v in rest {
                 *v = exp(*v - max);
                 sum += *v;
             }
             sum
         }
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { run(x) }
     };
     #[cfg(not(target_arch = "aarch64"))]
     let sum = {
@@ -207,14 +198,19 @@ pub fn sum_diff_sq(x: &[f32], b: &[f32]) -> f32 {
 fn sums(blocks: impl Iterator<Item = [f32; 16]>, rest: impl Iterator<Item = f32>) -> f32 {
     let mut s = [0f32; 16];
     #[cfg(target_arch = "aarch64")]
-    // SAFETY: NEON is mandatory on aarch64; loads and the store are whole arrays of 16 values.
-    unsafe {
-        let mut acc = neon::load(s.as_ptr());
-        for c in blocks {
-            let v = neon::load(c.as_ptr());
-            acc = core::array::from_fn(|i| core::arch::aarch64::vfmaq_f32(acc[i], v[i], v[i]));
+    {
+        #[inline]
+        #[target_feature(enable = "neon")]
+        fn run(blocks: impl Iterator<Item = [f32; 16]>, s: &mut [f32; 16]) {
+            let mut acc = neon::load(s);
+            for c in blocks {
+                let v = neon::load(&c);
+                acc = core::array::from_fn(|i| core::arch::aarch64::vfmaq_f32(acc[i], v[i], v[i]));
+            }
+            neon::store(s, &acc);
         }
-        neon::store(s.as_mut_ptr(), acc);
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe { run(blocks, &mut s) }
     }
     #[cfg(not(target_arch = "aarch64"))]
     for c in blocks {

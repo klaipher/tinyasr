@@ -251,17 +251,13 @@ pub(super) fn gemm(q: &Quant, a: &[f32], m: usize, bias: &[f32], wide: bool, out
     if unsafe { pthread_sigmask(SIG_BLOCK, &all, &mut old) } != 0 {
         return false;
     }
+    let kernel = if few { matvec } else { matmul };
     // SAFETY: the CPU has SME2 with 64-byte vectors and neither SM nor ZA is on (above); the job's pointers cover
     // `rows` rows, `panels` panels and `rows` x n outputs (asserted above; rows past `rows` and columns past n are
     // neither read from out nor written).
-    unsafe {
-        if few {
-            matvec(&job);
-        } else {
-            matmul(&job);
-        }
-        pthread_sigmask(SIG_SETMASK, &old, core::ptr::null_mut());
-    }
+    unsafe { kernel(&job) }
+    // SAFETY: puts back the mask of this thread that the first call read.
+    unsafe { pthread_sigmask(SIG_SETMASK, &old, core::ptr::null_mut()) };
     crate::pool::give_i8(act);
     crate::pool::give(sab);
     #[cfg(test)]
@@ -272,16 +268,10 @@ pub(super) fn gemm(q: &Quant, a: &[f32], m: usize, bias: &[f32], wide: bool, out
 /// Plain int8 rows (m x k) -> every 4 codes eight times over (half a vector), the operand of `matvec`: a half for each
 /// of the two 4 k steps in a panel's vector.
 fn broadcast(rows: &[i8], m: usize, k: usize) -> Vec<i8> {
-    use core::arch::aarch64::*;
     let mut out = crate::pool::any_i8(m * 8 * k); // every value is written
-    assert!(k.is_multiple_of(4) && rows.len() >= m * k);
-    for (src, dst) in rows[..m * k].chunks_exact(4).zip(out.chunks_exact_mut(32)) {
-        // SAFETY: 4 codes in, 32 bytes out.
-        unsafe {
-            let v = vreinterpretq_s8_s32(vld1q_dup_s32(src.as_ptr() as *const i32));
-            vst1q_s8(dst.as_mut_ptr(), v);
-            vst1q_s8(dst.as_mut_ptr().add(16), v);
-        }
+    assert!(k.is_multiple_of(4));
+    for (four, dst) in rows[..m * k].as_chunks::<4>().0.iter().zip(out.as_chunks_mut::<4>().0.as_chunks_mut::<8>().0) {
+        *dst = [*four; 8];
     }
     out
 }
@@ -299,33 +289,39 @@ fn by_blocks(sa: &[f32], m: usize, ng: usize) -> Vec<f32> {
 
 /// Plain int8 rows (m x k) -> blocks of 16 rows, for every 4 k the 16 rows' 4 codes (rows past m: zeros).
 fn interleave(rows: &[i8], m: usize, k: usize) -> Vec<i8> {
+    use super::reg::{put_s8x16, s8x16};
     use core::arch::aarch64::*;
+    /// Four rows' codes into every fourth vector of `dst` (4 rows x 4 k), from the first on.
+    #[target_feature(enable = "neon")]
+    fn four_rows(src: [&[i8]; 4], dst: &mut [[i8; 16]]) {
+        let src = src.map(|r| r.as_chunks::<16>().0);
+        let [mut r0, mut r1, mut r2, mut r3] = src.map(|r| r.iter());
+        // 16 k: four steps of 4 k, 64 bytes apart
+        for dst in dst.chunks_mut(16) {
+            let (Some(a), Some(b), Some(c), Some(d)) = (r0.next(), r1.next(), r2.next(), r3.next()) else { return };
+            let v = [a, b, c, d].map(|r| vreinterpretq_u32_s8(s8x16(r)));
+            let (t0, t1) = (vtrn1q_u32(v[0], v[1]), vtrn2q_u32(v[0], v[1]));
+            let (t2, t3) = (vtrn1q_u32(v[2], v[3]), vtrn2q_u32(v[2], v[3]));
+            let (w, y) = (vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2));
+            let (z, u) = (vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3));
+            let c = [vtrn1q_u64(w, y), vtrn1q_u64(z, u), vtrn2q_u64(w, y), vtrn2q_u64(z, u)];
+            for (dst, c) in dst.iter_mut().step_by(4).zip(c) {
+                put_s8x16(dst, vreinterpretq_s8_u64(c));
+            }
+        }
+    }
     let blocks = m.div_ceil(16);
     let mut out = crate::pool::any_i8(blocks * 16 * k); // every value is written
     let zero = vec![0i8; k];
-    assert!(k % 16 == 0 && rows.len() >= m * k);
-    for b in 0..blocks {
-        let dst = &mut out[b * 16 * k..(b + 1) * 16 * k];
+    assert!(k > 0 && k % 16 == 0 && rows.len() >= m * k);
+    for (b, dst) in out.as_chunks_mut::<16>().0.chunks_exact_mut(k).enumerate() {
         for four in 0..4 {
             let src: [&[i8]; 4] = core::array::from_fn(|i| {
                 let r = b * 16 + four * 4 + i;
                 if r < m { &rows[r * k..(r + 1) * k] } else { &zero[..] }
             });
-            for x in (0..k).step_by(16) {
-                // SAFETY: each row holds k codes, x + 16 <= k; dst holds 16 * k bytes and the last store ends at
-                // (x / 4 + 3) * 64 + four * 16 + 16 <= 16 * k.
-                unsafe {
-                    let v: [uint32x4_t; 4] = core::array::from_fn(|i| vreinterpretq_u32_s8(vld1q_s8(src[i].as_ptr().add(x))));
-                    let (t0, t1) = (vtrn1q_u32(v[0], v[1]), vtrn2q_u32(v[0], v[1]));
-                    let (t2, t3) = (vtrn1q_u32(v[2], v[3]), vtrn2q_u32(v[2], v[3]));
-                    let (w, y) = (vreinterpretq_u64_u32(t0), vreinterpretq_u64_u32(t2));
-                    let (z, u) = (vreinterpretq_u64_u32(t1), vreinterpretq_u64_u32(t3));
-                    let c = [vtrn1q_u64(w, y), vtrn1q_u64(z, u), vtrn2q_u64(w, y), vtrn2q_u64(z, u)];
-                    for (s, c) in c.iter().enumerate() {
-                        vst1q_s8(dst.as_mut_ptr().add((x / 4 + s) * 64 + four * 16), vreinterpretq_s8_u64(*c));
-                    }
-                }
-            }
+            // SAFETY: NEON is mandatory on aarch64.
+            unsafe { four_rows(src, &mut dst[four..]) }
         }
     }
     out
