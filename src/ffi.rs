@@ -7,6 +7,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::{c_char, CStr};
+use core::mem::MaybeUninit;
 
 use crate::{Event, Files, Models, Options, Session, Transcription, Word};
 
@@ -35,11 +36,11 @@ unsafe fn values<'a, T>(p: *const T, n: usize) -> Option<&'a [T]> {
     array(p, n).then(|| unsafe { core::slice::from_raw_parts(p, n) })
 }
 
-/// `values` for memory the caller lets us write.
-/// # Safety: a non-null, aligned p has room for n initialized (or `MaybeUninit`) values nothing else touches.
-unsafe fn values_mut<'a, T>(p: *mut T, n: usize) -> Option<&'a mut [T]> {
+/// `values` for memory the caller lets us write, which may be fresh.
+/// # Safety: a non-null, aligned p has room for n values nothing else touches.
+unsafe fn room<'a, T>(p: *mut T, n: usize) -> Option<&'a mut [MaybeUninit<T>]> {
     // SAFETY: not null, aligned and no longer than an array (`array`); writable by the caller's contract.
-    array(p, n).then(|| unsafe { core::slice::from_raw_parts_mut(p, n) })
+    array(p, n).then(|| unsafe { core::slice::from_raw_parts_mut(p.cast(), n) })
 }
 
 /// # Safety: p is null or points to n bytes.
@@ -59,7 +60,7 @@ unsafe fn samples<'a>(p: *const f32, n: usize) -> &'a [f32] {
 /// # Safety: buf is null or has room for len bytes.
 unsafe fn copy_text(s: &str, buf: *mut c_char, len: usize) {
     // SAFETY: null or len bytes of room by the caller's contract.
-    let Some(out) = (unsafe { values_mut(buf.cast::<core::mem::MaybeUninit<u8>>(), len) }) else { return };
+    let Some(out) = (unsafe { room(buf.cast::<u8>(), len) }) else { return };
     if len == 0 {
         return;
     }
@@ -557,8 +558,8 @@ pub unsafe extern "C" fn tinyasr_encode_own(m: *const Models, feats: *const f32,
         return 0;
     }
     // SAFETY: cap >= n floats of room by the caller's contract.
-    let Some(out) = (unsafe { values_mut(out, n) }) else { return 0 };
-    out.copy_from_slice(&enc[..n]);
+    let Some(out) = (unsafe { room(out, n) }) else { return 0 };
+    out.write_copy_of_slice(&enc[..n]);
     te
 }
 
