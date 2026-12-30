@@ -631,6 +631,5 @@ mod tests {
         unsafe { tinyasr_prof_report(report.as_mut_ptr(), report.len()) };
         // SAFETY: as above.
         unsafe { tinyasr_prof_report(core::ptr::null_mut(), 8) };
-        
     }
 }
