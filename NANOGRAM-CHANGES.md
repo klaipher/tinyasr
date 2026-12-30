@@ -148,7 +148,7 @@ bounds-checked `Span` calls instead of pointer and length pairs.
 - Sync: no copy or patch in the app repositories: the apps pin this branch (single source).
 
 ### Lints on unsafe code and on the model readers (2026-12-30)
-- What: `forbid(unsafe_code)` in pure modules; arithmetic denied in the model and ONNX readers; one checked helper for
+- What: `forbid(unsafe_code)` in pure modules; arithmetic denied in the model, ONNX and paragraph model readers; one checked helper for
   the C API's output slices.
-- Where: `src/{model,onnx,ffi,kernels}.rs` and the module headers.
+- Where: `src/{model,onnx,tinypar,ffi,kernels}.rs` and the module headers.
 - Upstream: yes, as is. Sync: keep the readers' arithmetic checked when merging.

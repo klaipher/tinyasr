@@ -42,6 +42,7 @@ enum Stored<'a> {
     Int { bits: u8, group: usize, row: usize, raw: &'a [u8], scale: &'a [u8], half: bool },
 }
 
+#[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
 impl<'a> Stored<'a> {
     fn data(self) -> Data<'a> {
         let f32s = |b: &[u8]| b.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
@@ -64,6 +65,8 @@ pub(crate) struct Ints<'a> {
     raw: &'a [u8], // rows x row codes: int8, or int4 offset by 8, two per byte (low nibble first)
 }
 
+// Plain arithmetic: read once per weight when a file is loaded (checked, a load takes 19% more instructions), and every
+// index is inside what `Tensors::parse` found in the file; the slices are bounds-checked besides.
 impl Ints<'_> {
     /// Code (r, c): int8, or int4 in -8..=7.
     #[inline(always)]
@@ -95,6 +98,7 @@ impl Ints<'_> {
     }
 }
 
+#[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
 impl Data<'_> {
     /// f32 values (rows x k, padding dropped).
     pub(crate) fn f32(self, dims: &[usize]) -> Vec<f32> {
@@ -103,7 +107,7 @@ impl Data<'_> {
             Data::Int(q) => {
                 let n = dims[0];
                 let k: usize = dims[1..].iter().product();
-                let mut out = Vec::with_capacity(n * k);
+                let mut out = Vec::with_capacity(n.saturating_mul(k));
                 for r in 0..n {
                     for c in 0..k {
                         out.push(q.value(r, c));
@@ -115,6 +119,7 @@ impl Data<'_> {
     }
 }
 
+#[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
 fn f16(h: u16) -> f32 {
     let (s, e, m) = ((h >> 15) as u32, ((h >> 10) & 0x1f) as u32, (h & 0x3ff) as u32);
     let bits = if e == 0 {
@@ -122,18 +127,18 @@ fn f16(h: u16) -> f32 {
             s << 31
         } else {
             // subnormal: normalize
-            let mut e = 127 - 15 + 1;
+            let mut e = 127u32 - 15 + 1;
             let mut m = m;
             while m & 0x400 == 0 {
                 m <<= 1;
-                e -= 1;
+                e = e.saturating_sub(1);
             }
             (s << 31) | (e << 23) | ((m & 0x3ff) << 13)
         }
     } else if e == 31 {
         (s << 31) | (0xff << 23) | (m << 13)
     } else {
-        (s << 31) | ((e + 127 - 15) << 23) | (m << 13)
+        (s << 31) | (e.saturating_add(127 - 15) << 23) | (m << 13)
     };
     f32::from_bits(bits)
 }
@@ -1420,6 +1425,8 @@ impl Model {
     /// The recognizer from its .tzf file. Every shape the model runs with is checked here against the settings and
     /// the other tensors, so a corrupted file or one for another version of the library is an error, never a crash
     /// later.
+    // Plain arithmetic: a setting is at most 65536 (`Tensors::c`) and a dimension of a tensor with values at most twice
+    // the file's length (`Tensors::parse` finds the values in the file), so no product here reaches 2^64.
     pub fn from_bytes(b: &[u8]) -> Result<Model, &'static str> {
         let mut w = Tensors::parse(b)?;
         let left = w.c("left_context", 0, 1024)?;

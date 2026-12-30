@@ -71,6 +71,7 @@ pub(crate) struct TinyPar {
 }
 
 #[inline]
+#[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
 fn f16_to_f32(bits: u16) -> f32 {
     let sign = ((bits >> 15) as u32) << 31;
     let exp = ((bits >> 10) & 0x1f) as u32;
@@ -83,10 +84,10 @@ fn f16_to_f32(bits: u16) -> f32 {
         let mut e: i32 = -14;
         while (m & 0x400) == 0 {
             m <<= 1;
-            e -= 1;
+            e = e.saturating_sub(1);
         }
         m &= 0x3ff;
-        return f32::from_bits(sign | (((e + 127) as u32) << 23) | (m << 13));
+        return f32::from_bits(sign | ((e.saturating_add(127) as u32) << 23) | (m << 13));
     }
     if exp == 31 {
         return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
@@ -112,27 +113,24 @@ fn layer_norm(x: &[f32], w: &[f32], b: &[f32], out: &mut [f32]) {
 
 // --- Minimal zero-dep JSON header parser for TPAR4 ---
 
+#[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
 fn find_json_str_array(s: &str, key: &str) -> Option<Vec<String>> {
-    let needle = alloc::format!("\"{}\":", key);
-    let pos = s.find(&needle)? + needle.len();
-    let rest = &s[pos..];
-    let start = rest.find('[')? + 1;
-    let end = rest[start..].find(']')?;
+    let (_, rest) = s.split_once(&alloc::format!("\"{}\":", key))?;
+    let (_, rest) = rest.split_once('[')?;
+    let (mut cur, _) = rest.split_once(']')?;
     let mut out = Vec::new();
-    let mut cur = &rest[start..start + end];
-    while let Some(q1) = cur.find('"') {
-        let after = &cur[q1 + 1..];
-        let q2 = after.find('"')?;
-        out.push(String::from(&after[..q2]));
-        cur = &after[q2 + 1..];
+    while let Some((_, after)) = cur.split_once('"') {
+        let (word, rest) = after.split_once('"')?;
+        out.push(String::from(word));
+        cur = rest;
     }
     Some(out)
 }
 
+#[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
 fn find_json_f32(s: &str, key: &str) -> Option<f32> {
-    let needle = alloc::format!("\"{}\":", key);
-    let pos = s.find(&needle)? + needle.len();
-    let rest = s[pos..].trim_start();
+    let (_, rest) = s.split_once(&alloc::format!("\"{}\":", key))?;
+    let rest = rest.trim_start();
     let end = rest.find(|c: char| !matches!(c, '0'..='9' | '.' | '-' | '+' | 'e' | 'E')).unwrap_or(rest.len());
     rest[..end].parse::<f32>().ok()
 }
@@ -146,41 +144,34 @@ struct TensorSpec {
     n_bytes: usize,
 }
 
+#[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
 fn find_json_usize(s: &str, key: &str) -> Option<usize> {
-    let needle = alloc::format!("\"{}\":", key);
-    let pos = s.find(&needle)? + needle.len();
-    let rest = s[pos..].trim_start();
+    let (_, rest) = s.split_once(&alloc::format!("\"{}\":", key))?;
+    let rest = rest.trim_start();
     let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
     rest[..end].parse::<usize>().ok()
 }
 
+#[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
 fn find_json_str(s: &str, key: &str) -> Option<String> {
-    let needle = alloc::format!("\"{}\":", key);
-    let pos = s.find(&needle)? + needle.len();
-    let rest = s[pos..].trim_start();
-    if !rest.starts_with('"') {
-        return None;
-    }
-    let after = &rest[1..];
-    let q2 = after.find('"')?;
-    Some(String::from(&after[..q2]))
+    let (_, rest) = s.split_once(&alloc::format!("\"{}\":", key))?;
+    let (word, _) = rest.trim_start().strip_prefix('"')?.split_once('"')?;
+    Some(String::from(word))
 }
 
+#[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
 fn parse_tensors_header(hdr: &str) -> Option<Vec<TensorSpec>> {
-    let pos = hdr.find("\"tensors\":")? + "\"tensors\":".len();
-    let mut cur = &hdr[pos..];
+    let (_, mut cur) = hdr.split_once("\"tensors\":")?;
     let mut out = Vec::new();
-    while let Some(b1) = cur.find('{') {
-        let after = &cur[b1 + 1..];
-        let b2 = after.find('}')?;
-        let obj = &after[..b2];
+    while let Some((_, after)) = cur.split_once('{') {
+        let (obj, rest) = after.split_once('}')?;
         let name = find_json_str(obj, "name")?;
         let dtype = find_json_str(obj, "dtype")?;
-        let sp = obj.find("\"shape\":")? + "\"shape\":".len();
-        let s1 = obj[sp..].find('[')? + 1;
-        let s2 = obj[sp + s1..].find(']')?;
+        let (_, shape) = obj.split_once("\"shape\":")?;
+        let (_, shape) = shape.split_once('[')?;
+        let (shape, _) = shape.split_once(']')?;
         let mut numel = 1usize;
-        for part in obj[sp + s1..sp + s1 + s2].split(',') {
+        for part in shape.split(',') {
             let d = part.trim().parse::<usize>().ok()?;
             numel = numel.checked_mul(d)?;
         }
@@ -189,21 +180,23 @@ fn parse_tensors_header(hdr: &str) -> Option<Vec<TensorSpec>> {
         let n_scales = if is_q4 { find_json_usize(obj, "n_scales")? } else { 0 };
         let n_bytes = if !is_q4 { find_json_usize(obj, "n_bytes")? } else { 0 };
         out.push(TensorSpec { name, is_q4, numel, n_packed, n_scales, n_bytes });
-        cur = &after[b2 + 1..];
+        cur = rest;
     }
     Some(out)
 }
 
 impl TinyPar {
+    #[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
     pub(crate) fn from_bytes(data: &[u8]) -> Result<TinyPar, &'static str> {
         if data.len() < 12 || &data[0..8] != b"TPAR4\0\0\0" {
             return Err("not a TPAR4 paragraph model");
         }
         let hlen = u32::from_le_bytes([data[8], data[9], data[10], data[11]]) as usize;
-        if hlen > data.len() - 12 || hlen > 1024 * 1024 {
+        let start = hlen.saturating_add(12);
+        if start > data.len() || hlen > 1024 * 1024 {
             return Err("truncated or oversized TPAR4 header");
         }
-        let hdr = core::str::from_utf8(&data[12..12 + hlen]).map_err(|_| "invalid TPAR4 header utf8")?;
+        let hdr = core::str::from_utf8(&data[12..start]).map_err(|_| "invalid TPAR4 header utf8")?;
         let lang_list = find_json_str_array(hdr, "lang_list").ok_or("missing lang_list")?;
         if lang_list.is_empty() || lang_list.len() > 512 {
             return Err("invalid TPAR4 lang_list");
@@ -220,7 +213,7 @@ impl TinyPar {
             return Err("invalid TPAR4 tensor count");
         }
 
-        let mut off = 12 + hlen;
+        let mut off = start;
         let mut emb_q4: Option<Vec<u8>> = None;
         let mut emb_sc: Option<Vec<f32>> = None;
         let mut map: Vec<(String, Vec<f32>)> = Vec::with_capacity(specs.len());
@@ -233,11 +226,11 @@ impl TinyPar {
                 if end > data.len() || sp.n_packed != NUM_BUCKETS * 32 || sp.n_scales != NUM_BUCKETS * 2 {
                     return Err("truncated TPAR4 emb tensor");
                 }
-                emb_q4 = Some(data[off..off + sp.n_packed].to_vec());
-                let sc_bytes = &data[off + sp.n_packed..end];
+                let (packed, sc_bytes) = data[off..end].split_at(sp.n_packed);
+                emb_q4 = Some(packed.to_vec());
                 let mut sc = Vec::with_capacity(NUM_BUCKETS);
-                for g in 0..NUM_BUCKETS {
-                    let v = f16_to_f32(u16::from_le_bytes([sc_bytes[2 * g], sc_bytes[2 * g + 1]]));
+                for &b in sc_bytes.as_chunks::<2>().0 {
+                    let v = f16_to_f32(u16::from_le_bytes(b));
                     if !v.is_finite() {
                         return Err("non-finite TPAR4 emb scale");
                     }
@@ -255,32 +248,20 @@ impl TinyPar {
                 if end > data.len() || sp.n_packed < need_packed || sp.n_scales % 2 != 0 || sp.n_scales / 2 < need_groups {
                     return Err("truncated TPAR4 q4 tensor");
                 }
-                let packed = &data[off..off + sp.n_packed];
-                let sc_bytes = &data[off + sp.n_packed..end];
+                let (packed, sc_bytes) = data[off..end].split_at(sp.n_packed);
                 off = end;
-                let n_groups = sp.n_scales / 2;
-                let mut scales = Vec::with_capacity(n_groups);
-                for g in 0..n_groups {
-                    let v = f16_to_f32(u16::from_le_bytes([sc_bytes[2 * g], sc_bytes[2 * g + 1]]));
+                let mut scales = Vec::with_capacity(sp.n_scales / 2);
+                for &b in sc_bytes.as_chunks::<2>().0 {
+                    let v = f16_to_f32(u16::from_le_bytes(b));
                     if !v.is_finite() {
                         return Err("non-finite TPAR4 scale");
                     }
                     scales.push(v);
                 }
-                let mut idx = 0usize;
-                for &byte in packed {
-                    if idx >= sp.numel {
-                        break;
-                    }
-                    let q0 = (byte & 0x0f) as i32 - 8;
-                    vals.push(q0 as f32 * scales[idx / 64]);
-                    idx += 1;
-                    if idx >= sp.numel {
-                        break;
-                    }
-                    let q1 = (byte >> 4) as i32 - 8;
-                    vals.push(q1 as f32 * scales[idx / 64]);
-                    idx += 1;
+                for idx in 0..sp.numel {
+                    let byte = packed[idx / 2]; // low nibble first
+                    let q = if idx % 2 == 0 { byte & 0x0f } else { byte >> 4 };
+                    vals.push((f32::from(q) - 8.0) * scales[idx / 64]);
                 }
             } else {
                 let expect_bytes = sp.numel.checked_mul(2).ok_or("TPAR4 size overflow")?;
@@ -290,8 +271,8 @@ impl TinyPar {
                 }
                 let raw = &data[off..end];
                 off = end;
-                for i in 0..sp.numel {
-                    let v = f16_to_f32(u16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]));
+                for &b in raw.as_chunks::<2>().0 {
+                    let v = f16_to_f32(u16::from_le_bytes(b));
                     if !v.is_finite() {
                         return Err("non-finite TPAR4 f16 weight");
                     }
@@ -312,7 +293,7 @@ impl TinyPar {
 
         let emb_q4 = emb_q4.ok_or("missing TPAR4 emb.weight")?;
         let emb_sc = emb_sc.ok_or("missing TPAR4 emb.weight scales")?;
-        let lang_emb = take("lang_emb.weight", lang_list.len() * LANG_EMB_DIM)?;
+        let lang_emb = take("lang_emb.weight", lang_list.len().saturating_mul(LANG_EMB_DIM))?;
         let in_w = Packed::from_rows(&take("in_proj.0.weight", D_MODEL * IN_DIM)?, D_MODEL, IN_DIM);
         let in_b = take("in_proj.0.bias", D_MODEL)?;
         let in_nw = take("in_proj.1.weight", D_MODEL)?;

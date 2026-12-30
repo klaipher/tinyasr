@@ -653,6 +653,7 @@ pub struct ZapEncoder {
 }
 
 impl ZapEncoder {
+    // Plain arithmetic: the numbers are bounded as in `Model::from_bytes`.
     pub(crate) fn load(w: &mut Tensors) -> R<Self> {
         let ns = w.c("n_stacks", 1, 16)?;
         let d0 = w.c("encoder_dim.0", 4, 4096)?;

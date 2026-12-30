@@ -14,6 +14,10 @@ head commit when the app repositories pin them. Commits that change only these t
 - 2026-12-30: `unsafe_code` is forbidden in the pure modules; integer arithmetic is denied in the readers of model
   files, which now check or saturate. Output slices of the C API come from one checked helper, and four unchecked
   indexings in the x86 kernels are iterators. Same output.
+- 2026-12-30: the paragraph model's reader (`tinypar.rs`) is under the same arithmetic lint and cuts its header with
+  `split_once` instead of offsets; so are the value readers of the recognizer's file, except the one that runs once per
+  weight (19% of a load). 12000 mutated files of the three formats give the same result or the same error as before, with
+  overflow checks on; loading takes 0.7% more instructions.
 - 2026-12-30: a model file whose tensor sizes, next to a size of 0, do not fit together is refused when it is read
   (a3c4d22; before, a build with overflow checks stopped). The header asks for models without any session or file, not only
   without a running one, in `tinyasr_set_para`, `tinyasr_set_threads` and `tinyasr_set_parallel_for` (d8939b3).
