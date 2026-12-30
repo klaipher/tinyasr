@@ -11,6 +11,12 @@ one code commit is left, our Accelerate commit (3 files, +108/-3, checked 2026-1
 (`scripts/build-on-device-speech.sh`); Android `TMessagesProj/jni/tinyasr` (`prebuild/build_rust_bundle.sh`). Manifest:
 `shared-libraries.json` in klaipher/nanogram-deps (`kind: fork`, branch `nanogram`).
 
+### Sizes behind a zero, setters without sessions (2026-12-30)
+- What: `Tensors::parse` checks the product of the sizes that are not 0 (test `sizes_behind_a_zero_are_checked`); the header
+  and SAFETY comments of the three setters ask that no session or file of the models exists, as they take them exclusively.
+- Where: `src/model.rs`, `src/ffi.rs`, `include/tinyasr.h`.
+- Upstream: the first, yes.
+
 ### C API argument checks and unsafe lints (2026-12-30)
 - What: misaligned pointers and impossible lengths are refused (test `bad_arrays_are_refused*`); `unsafe_op_in_unsafe_fn`,
   `clippy::undocumented_unsafe_blocks` and `clippy::multiple_unsafe_ops_per_block` at deny outside tests.

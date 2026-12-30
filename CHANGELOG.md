@@ -11,6 +11,9 @@ head commit when the app repositories pin them. Commits that change only these t
 
 ## Unreleased
 
+- 2026-12-30: a model file whose tensor sizes, next to a size of 0, do not fit together is refused when it is read
+  (a3c4d22; before, a build with overflow checks stopped). The header asks for models without any session or file, not only
+  without a running one, in `tinyasr_set_para`, `tinyasr_set_threads` and `tinyasr_set_parallel_for` (d8939b3).
 - 2026-12-30: the C API refuses a pointer that is misaligned or a length no array can have, instead of building a slice
   from it (5cf1422). Every unsafe block says why it holds, one operation a block, under denied lints (66f8a8a). Same output.
   Release overflow checks stay off: 19 to 28% more instructions with them (M4).
