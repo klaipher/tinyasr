@@ -35,6 +35,13 @@ unsafe fn values<'a, T>(p: *const T, n: usize) -> Option<&'a [T]> {
     array(p, n).then(|| unsafe { core::slice::from_raw_parts(p, n) })
 }
 
+/// `values` for memory the caller lets us write.
+/// # Safety: a non-null, aligned p has room for n initialized (or `MaybeUninit`) values nothing else touches.
+unsafe fn values_mut<'a, T>(p: *mut T, n: usize) -> Option<&'a mut [T]> {
+    // SAFETY: not null, aligned and no longer than an array (`array`); writable by the caller's contract.
+    array(p, n).then(|| unsafe { core::slice::from_raw_parts_mut(p, n) })
+}
+
 /// # Safety: p is null or points to n bytes.
 unsafe fn bytes<'a>(p: *const u8, n: usize) -> Option<&'a [u8]> {
     // SAFETY: the caller's contract.
@@ -51,11 +58,11 @@ unsafe fn samples<'a>(p: *const f32, n: usize) -> &'a [f32] {
 /// `s` as a NUL-terminated string in the `len` bytes at `buf`, cut to fit; nothing for a null `buf` or `len` 0.
 /// # Safety: buf is null or has room for len bytes.
 unsafe fn copy_text(s: &str, buf: *mut c_char, len: usize) {
-    if !array(buf, len) || len == 0 {
+    // SAFETY: null or len bytes of room by the caller's contract.
+    let Some(out) = (unsafe { values_mut(buf.cast::<core::mem::MaybeUninit<u8>>(), len) }) else { return };
+    if len == 0 {
         return;
     }
-    // SAFETY: not null, len bytes of room by the caller's contract.
-    let out = unsafe { core::slice::from_raw_parts_mut(buf.cast::<core::mem::MaybeUninit<u8>>(), len) };
     let n = s.len().min(len - 1);
     for (o, &b) in out.iter_mut().zip(&s.as_bytes()[..n]) {
         o.write(b);
@@ -549,8 +556,9 @@ pub unsafe extern "C" fn tinyasr_encode_own(m: *const Models, feats: *const f32,
     if te == 0 || n > cap || n > enc.len() {
         return 0;
     }
-    // SAFETY: not null and aligned (`array`), cap >= n floats of room by the caller's contract.
-    unsafe { core::slice::from_raw_parts_mut(out, n) }.copy_from_slice(&enc[..n]);
+    // SAFETY: cap >= n floats of room by the caller's contract.
+    let Some(out) = (unsafe { values_mut(out, n) }) else { return 0 };
+    out.copy_from_slice(&enc[..n]);
     te
 }
 
@@ -589,6 +597,30 @@ mod tests {
             // SAFETY: buf has at least len bytes.
             unsafe { copy_text("hello", buf.as_mut_ptr().cast(), len) };
             assert_eq!(buf, want, "len {len}");
+        }
+    }
+
+    /// The entry points without a model, with what C can get wrong (Miri runs this).
+    #[test]
+    #[allow(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
+    fn the_c_interface_without_a_model() {
+        let none = core::ptr::null::<u8>();
+        let pcm = [0f32; 4];
+        unsafe {
+            let mut error = [7 as c_char; 16];
+            assert!(tinyasr_load(none, 0, none, 0, error.as_mut_ptr(), error.len()).is_null());
+            assert!(tinyasr_load(b"x".as_ptr(), 1, b"x".as_ptr(), 1, core::ptr::null_mut(), 0).is_null());
+            assert_eq!(tinyasr_lang_count(core::ptr::null()), 0);
+            assert_eq!(tinyasr_chunk_ms(core::ptr::null()), 0);
+            assert!(tinyasr_file_new(core::ptr::null(), pcm.as_ptr(), pcm.len(), core::ptr::null(), 1).is_null());
+            assert!(tinyasr_speech_new(none, 0, pcm.as_ptr(), pcm.len(), None, core::ptr::null_mut(), 1).is_null());
+            tinyasr_session_free(core::ptr::null_mut());
+            tinyasr_file_free(core::ptr::null_mut());
+            tinyasr_speech_free(core::ptr::null_mut());
+            tinyasr_free(core::ptr::null_mut());
+            let mut report = [7 as c_char; 8];
+            tinyasr_prof_report(report.as_mut_ptr(), report.len());
+            tinyasr_prof_report(core::ptr::null_mut(), 8);
         }
     }
 }

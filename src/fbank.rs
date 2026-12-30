@@ -3,6 +3,8 @@
 //! between 20 Hz and 7600 Hz, no dither, `snip_edges = false` (frame i is centred on sample 160 i + 80, samples
 //! before the start are mirrored). Streaming: frames come out as soon as their window is complete.
 
+#![forbid(unsafe_code)]
+
 use alloc::vec;
 use alloc::vec::Vec;
 

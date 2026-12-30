@@ -1,5 +1,7 @@
 //! Words out of tokens, and the demo's text touches: sentence ends, capitals, paired quotes.
 
+#![forbid(unsafe_code)]
+
 #[cfg(not(feature = "std"))]
 use crate::compat::F64Ext;
 use alloc::string::String;

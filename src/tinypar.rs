@@ -1,6 +1,8 @@
 //! tinypar: ~790 KB int4-g64 all-languages paragraph & line-break model (0 = space, 1 = \n, 2 = \n\n).
 //! Pure Rust, zero dependencies, no_std + alloc compatible, zero unsafe.
 
+#![forbid(unsafe_code)]
+
 use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec::Vec;

@@ -4,6 +4,8 @@
 //! `CAP` values are kept, and none after the outermost call returns (`clear`): memory at rest is unchanged.
 //! Which buffer a caller gets never changes a result (they are zeroed or overwritten whole).
 
+#![forbid(unsafe_code)]
+
 use alloc::vec::Vec;
 
 /// A buffer of n zeros.

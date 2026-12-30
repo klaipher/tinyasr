@@ -3608,7 +3608,7 @@ mod x86 {
         unsafe {
             let (ap, qp) = (a.as_ptr(), q.as_mut_ptr());
             let (half, sign) = (_mm512_set1_ps(0.5), _mm512_set1_ps(-0.0));
-            for i in 0..m * ng {
+            for (i, (s, sum)) in s[..m * ng].iter_mut().zip(&mut sum[..m * ng]).enumerate() {
                 let x = ap.add(i * g);
                 let mut mx = _mm512_setzero_ps();
                 for j in (0..g).step_by(16) {
@@ -3626,8 +3626,8 @@ mod x86 {
                     sm = _mm512_add_epi32(sm, t);
                     _mm_storeu_si128(qp.add(i * g + j) as *mut _, _mm512_cvtepi32_epi8(t));
                 }
-                *s.get_unchecked_mut(i) = max / 127.0;
-                *sum.get_unchecked_mut(i) = _mm512_reduce_add_epi32(sm);
+                *s = max / 127.0;
+                *sum = _mm512_reduce_add_epi32(sm);
             }
         }
     }
@@ -3641,7 +3641,7 @@ mod x86 {
         unsafe {
             let (ap, qp) = (a.as_ptr(), q.as_mut_ptr());
             let (half, sign) = (_mm256_set1_ps(0.5), _mm256_set1_ps(-0.0));
-            for i in 0..m * ng {
+            for (i, (s, sum)) in s[..m * ng].iter_mut().zip(&mut sum[..m * ng]).enumerate() {
                 let x = ap.add(i * g);
                 let mut mx = [_mm256_setzero_ps(); 2];
                 for j in (0..g).step_by(16) {
@@ -3670,9 +3670,9 @@ mod x86 {
                     let p8 = _mm_packs_epi16(_mm_packs_epi32(t[0], t[1]), _mm_packs_epi32(t[2], t[3]));
                     _mm_storeu_si128(qp.add(i * g + j) as *mut _, p8);
                 }
-                *s.get_unchecked_mut(i) = max / 127.0;
+                *s = max / 127.0;
                 let s2 = _mm_add_epi32(s4, _mm_unpackhi_epi64(s4, s4));
-                *sum.get_unchecked_mut(i) = _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_shuffle_epi32::<1>(s2)));
+                *sum = _mm_cvtsi128_si32(_mm_add_epi32(s2, _mm_shuffle_epi32::<1>(s2)));
             }
         }
     }

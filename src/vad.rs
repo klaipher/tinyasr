@@ -3,6 +3,8 @@
 //! STFT as a convolution (256-sample window, hop 128) -> magnitude -> 4 convolutions (k=3) with ReLU -> LSTM cell
 //! (128) -> ReLU -> linear -> sigmoid. The model sees 64 samples of the previous chunk before each chunk.
 
+#![forbid(unsafe_code)]
+
 use alloc::vec;
 use alloc::vec::Vec;
 

@@ -6,6 +6,9 @@
 //! The stages nest (a file's `next()` holds its scans and decodes, a `full()` its fbank, encoder and search), add up
 //! over threads (the decode thread's beside the caller's) and are process-wide: a live session's full-context passes
 //! count too. Changes no result.
+
+#![forbid(unsafe_code)]
+
 #![cfg_attr(not(feature = "std"), allow(dead_code))]
 
 use alloc::string::String;

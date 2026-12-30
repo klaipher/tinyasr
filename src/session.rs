@@ -9,6 +9,8 @@
 //! started; `finish` freezes everything (the last sentence's end: see `close_last`). Language: one fixed, or with
 //! several allowed each re-decode runs in each of them and keeps the one the model is surest of (the stream follows).
 
+#![forbid(unsafe_code)]
+
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;

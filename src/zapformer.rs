@@ -3,6 +3,8 @@
 //! Shares the TZF weight format, SIMD `Linear` / `gemm` kernels, Fbank front-end, and TDT + LSTM
 //! decoder/joiner with Zipformer2. Activations are row-major `t x channels`.
 
+#![forbid(unsafe_code)]
+
 use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;

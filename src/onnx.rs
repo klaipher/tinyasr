@@ -1,6 +1,9 @@
 //! Just enough of the ONNX format (protobuf) to take weights out of a model file: every tensor of the file
 //! (initializers and Constant nodes, subgraphs included), by name.
 
+#![forbid(unsafe_code)]
+#![deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
+
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -88,7 +91,7 @@ impl Graph {
                         let (an, av) = a?;
                         match an {
                             5 => value = Some(tensor(av.bytes()?)?.1),
-                            6 => self.graph(av.bytes()?, depth + 1)?,
+                            6 => self.graph(av.bytes()?, depth.saturating_add(1))?,
                             _ => {}
                         }
                     }
@@ -215,7 +218,7 @@ fn varint(b: &[u8], p: &mut usize) -> Result<u64, &'static str> {
     let mut v = 0u64;
     for shift in (0..64).step_by(7) {
         let c = *b.get(*p).ok_or("ONNX model: truncated")?;
-        *p += 1;
+        *p = p.saturating_add(1);
         v |= ((c & 0x7f) as u64) << shift;
         if c & 0x80 == 0 {
             return Ok(v);
@@ -252,8 +255,8 @@ impl<'a> Iterator for Fields<'a> {
                     Value::Bytes(s)
                 }
                 5 => {
-                    let c = b.get(p..p + 4).ok_or("ONNX model: truncated")?;
-                    p += 4;
+                    let c = b.get(p..p.saturating_add(4)).ok_or("ONNX model: truncated")?;
+                    p = p.saturating_add(4);
                     Value::Fixed32(u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
                 }
                 _ => return Err("ONNX model: unsupported field type"),

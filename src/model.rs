@@ -7,6 +7,8 @@
 //!   carrying the attention keys/values, the nonlinear-attention input and the convolution tails between chunks,
 //!   as icefall's `streaming_forward` and the sherpa-onnx export do.
 
+#![forbid(unsafe_code)]
+
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec;
@@ -149,6 +151,7 @@ struct Rd<'a> {
     p: usize,
 }
 
+#[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
 impl<'a> Rd<'a> {
     fn take(&mut self, n: usize) -> R<&'a [u8]> {
         let end = self.p.checked_add(n).ok_or(TRUNCATED)?;
@@ -157,7 +160,7 @@ impl<'a> Rd<'a> {
         Ok(s)
     }
     fn align4(&mut self) {
-        self.p = self.p.saturating_add((4 - self.p % 4) % 4);
+        self.p = self.p.saturating_add(self.p.wrapping_neg() & 3);
     }
     fn u8(&mut self) -> R<u8> {
         Ok(self.take(1)?[0])
@@ -176,6 +179,7 @@ impl<'a> Rd<'a> {
     }
 }
 
+#[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
 impl<'a> Tensors<'a> {
     /// The `.tzf` file written by `export_tzf.py` (TZF1: f32) or `export_tzf2.py` (TZF2: integer weights; TZF3: as
     /// TZF2 plus text settings after the integer ones). Every size is checked against the file, so a corrupted file is
@@ -230,7 +234,7 @@ impl<'a> Tensors<'a> {
             }
             r.align4();
             let rows = dims[0];
-            let row = (n / rows).div_ceil(group).checked_mul(group).ok_or(BAD)?;
+            let row = n.checked_div(rows).ok_or(BAD)?.div_ceil(group).checked_mul(group).ok_or(BAD)?;
             let total = rows.checked_mul(row).ok_or(BAD)?;
             let raw = match bits {
                 8 => r.take(total)?,
@@ -238,7 +242,7 @@ impl<'a> Tensors<'a> {
                 _ => return Err("model file: unsupported integer width"),
             };
             r.align4();
-            let ns = total / group;
+            let ns = total.checked_div(group).ok_or(BAD)?;
             let half = st == 1;
             let scale = r.take(ns.checked_mul(if half { 2 } else { 4 }).ok_or(BAD)?)?;
             t.insert(k, (dims, Stored::Int { bits, group, row, raw, scale, half }));
@@ -295,20 +299,20 @@ impl<'a> Tensors<'a> {
     /// column (a * 3 + b) * cin + ci is PyTorch's ci * 9 + a * 3 + b. Integer weights stay integer when one group
     /// spans the row (the reordering keeps every group's set of weights); otherwise f32.
     pub(crate) fn conv_linear(&mut self, k: &str, cout: usize, cin: usize) -> R<Linear> {
-        let kk = 9 * cin;
+        let kk = cin.saturating_mul(9);
         let (d, data) = self.take(&alloc::format!("{k}.weight"))?;
         if d.first() != Some(&cout) || d[1..].iter().product::<usize>() != kk {
             return Err(SHAPE);
         }
         let b = Some(self.vec(&alloc::format!("{k}.bias"), cout)?);
-        let perm = |p: usize| (p % cin) * 9 + p / cin;
+        let perm = |p: usize| p.checked_rem(cin).unwrap_or(0).saturating_mul(9).saturating_add(p.checked_div(cin).unwrap_or(0));
         let w = match data {
             Data::Int(q) if q.row == kk && q.group == kk && kk % 16 == 0 => {
                 Weight::Int(Quant::new(cout, kk, kk, q.bits == 4, |j, p| q.code(j, perm(p)), |j, _| q.scale(j, 0)))
             }
             data => {
                 let v = data.f32(&d);
-                let pv: Vec<f32> = (0..cout * kk).map(|i| v[(i / kk) * kk + perm(i % kk)]).collect();
+                let pv: Vec<f32> = (0..cout.saturating_mul(kk)).map(|i| v[i.checked_div(kk).unwrap_or(0).saturating_mul(kk).saturating_add(perm(i.checked_rem(kk).unwrap_or(0)))]).collect();
                 Weight::F32(Packed::from_rows(&pv, cout, kk))
             }
         };
@@ -330,7 +334,7 @@ impl<'a> Tensors<'a> {
         let w = match data {
             // integer weights stay integer (int4 packed two per byte) when the groups tile the row in steps of 16
             Data::Int(q) if q.row == kk && q.group % 16 == 0 => {
-                Weight::Int(Quant::new(rows, kk, q.group, q.bits == 4, |j, p| q.code(j, p), |j, c| q.scale(j, c * q.group)))
+                Weight::Int(Quant::new(rows, kk, q.group, q.bits == 4, |j, p| q.code(j, p), |j, c| q.scale(j, c.saturating_mul(q.group))))
             }
             data => Weight::F32(Packed::from_rows(&data.f32(&d), rows, kk)),
         };
@@ -357,6 +361,7 @@ struct BiasNorm {
 }
 
 impl BiasNorm {
+    #[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
     fn load(w: &mut Tensors, k: &str, dim: usize) -> R<BiasNorm> {
         Ok(BiasNorm { bias: w.vec(&alloc::format!("{k}.bias"), dim)?, scale: exp(w.scalar(&alloc::format!("{k}.log_scale"))?) })
     }
@@ -1085,6 +1090,7 @@ fn gelu(x: &mut [f32]) {
 
 impl Head {
     /// `enc_dim`: encoder output width, `dec_dim`: decoder output width (before the joiner).
+    #[deny(clippy::arithmetic_side_effects)] // reads a file's numbers: checked or saturating, whatever the build flags
     fn load(w: &mut Tensors, enc_dim: usize, dec_dim: usize) -> R<Option<Head>> {
         if !w.has("eou_head.e.0.weight") {
             return Ok(None);
@@ -1092,9 +1098,9 @@ impl Head {
         let e = w.linear("eou_head.e.0", true, None, enc_dim)?;
         let hd = e.n();
         let d = w.linear("eou_head.d.0", true, None, dec_dim)?;
-        let out0 = w.linear("eou_head.out.0", true, None, 2 * hd + d.n())?;
+        let out0 = w.linear("eou_head.out.0", true, None, hd.saturating_mul(2).saturating_add(d.n()))?;
         Ok(Some(Head {
-            pos: w.vec("eou_head.pos", HEAD_K * hd)?,
+            pos: w.vec("eou_head.pos", HEAD_K.saturating_mul(hd))?,
             att: w.linear("eou_head.att", true, Some(1), hd)?,
             out2: w.linear("eou_head.out.2", true, None, out0.n())?,
             e,
