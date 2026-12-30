@@ -211,7 +211,9 @@ fn blocked(a: &[f32], b: &(impl Panels + Sync), bias: Option<&[f32]>, out: &mut 
             #[allow(unsafe_code)]
             // SAFETY: the level was detected on this CPU (`x86`)
             match x86() {
+                // SAFETY: `x86()` found Avx512 on this CPU.
                 X86::Avx512 => unsafe { x86::rows_avx512(&a[i0 * k..i1 * k], k, panel, &init, o, n, cols) },
+                // SAFETY: `x86()` found Avx2 | Avx on this CPU.
                 X86::Avx2 | X86::Avx => unsafe { x86::rows_avx(&a[i0 * k..i1 * k], k, panel, &init, o, n, cols) },
                 X86::Sse2 => rows(&a[i0 * k..i1 * k], k, panel, &init, o, n, cols),
             }
@@ -510,8 +512,11 @@ pub fn vector<R>(f: impl FnOnce() -> R) -> R {
         #[allow(unsafe_code)]
         // SAFETY: the level was detected on this CPU (`x86`).
         match x86() {
+            // SAFETY: `x86()` found Avx512 on this CPU.
             X86::Avx512 => return unsafe { avx512(f) },
+            // SAFETY: `x86()` found Avx2 on this CPU.
             X86::Avx2 => return unsafe { avx2(f) },
+            // SAFETY: `x86()` found Avx on this CPU.
             X86::Avx => return unsafe { avx(f) },
             X86::Sse2 => {}
         }
@@ -2938,8 +2943,11 @@ impl QuantF {
                     #[allow(unsafe_code)]
                     // SAFETY: the level was detected on this CPU (`x86`).
                     match x86() {
+                        // SAFETY: `x86()` found Avx512 on this CPU.
                         X86::Avx512 => unsafe { avx512(self, a, m, bias, jp0, jp1, &mut o) },
+                        // SAFETY: `x86()` found Avx2 on this CPU.
                         X86::Avx2 => unsafe { avx2(self, a, m, bias, jp0, jp1, &mut o) },
+                        // SAFETY: `x86()` found Avx on this CPU.
                         X86::Avx => unsafe { avx(self, a, m, bias, jp0, jp1, &mut o) },
                         X86::Sse2 => self.panels_small(a, m, bias, jp0, jp1, &mut o),
                     }
