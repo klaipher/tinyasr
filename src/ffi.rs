@@ -22,15 +22,45 @@ pub struct CFile {
     out: Vec<u8>,
 }
 
+/// Whether `p` can be the start of `n` values: not null, aligned, and no longer than an array can be. What C can get
+/// wrong without the pointer being dangling, refused rather than undefined.
+fn array<T>(p: *const T, n: usize) -> bool {
+    !p.is_null() && p.is_aligned() && n <= isize::MAX as usize / core::mem::size_of::<T>().max(1)
+}
+
+/// The n values at p; None where `array` refuses.
+/// # Safety: a non-null, aligned p points to n initialized values that nothing writes while the reference lives.
+unsafe fn values<'a, T>(p: *const T, n: usize) -> Option<&'a [T]> {
+    // SAFETY: not null, aligned and no longer than an array (`array`); readable by the caller's contract.
+    array(p, n).then(|| unsafe { core::slice::from_raw_parts(p, n) })
+}
+
 /// # Safety: p is null or points to n bytes.
 unsafe fn bytes<'a>(p: *const u8, n: usize) -> Option<&'a [u8]> {
-    if p.is_null() { None } else { Some(unsafe { core::slice::from_raw_parts(p, n) }) }
+    // SAFETY: the caller's contract.
+    unsafe { values(p, n) }
 }
 
 /// n samples at p; null (or n = 0): none.
 /// # Safety: p is null or points to n floats.
 unsafe fn samples<'a>(p: *const f32, n: usize) -> &'a [f32] {
-    if p.is_null() || n == 0 { &[] } else { unsafe { core::slice::from_raw_parts(p, n) } }
+    // SAFETY: the caller's contract.
+    unsafe { values(p, n) }.unwrap_or(&[])
+}
+
+/// `s` as a NUL-terminated string in the `len` bytes at `buf`, cut to fit; nothing for a null `buf` or `len` 0.
+/// # Safety: buf is null or has room for len bytes.
+unsafe fn copy_text(s: &str, buf: *mut c_char, len: usize) {
+    if !array(buf, len) || len == 0 {
+        return;
+    }
+    // SAFETY: not null, len bytes of room by the caller's contract.
+    let out = unsafe { core::slice::from_raw_parts_mut(buf.cast::<core::mem::MaybeUninit<u8>>(), len) };
+    let n = s.len().min(len - 1);
+    for (o, &b) in out.iter_mut().zip(&s.as_bytes()[..n]) {
+        o.write(b);
+    }
+    out[n].write(0);
 }
 
 /// A string (null or not UTF-8: empty).
@@ -39,12 +69,14 @@ unsafe fn text<'a>(p: *const c_char) -> &'a str {
     if p.is_null() {
         return "";
     }
+    // SAFETY: not null, so NUL-terminated by the caller's contract.
     unsafe { CStr::from_ptr(p) }.to_str().unwrap_or("")
 }
 
 /// A comma-separated list of language codes ("en,ru"); null or empty: all.
 /// # Safety: p is null or a NUL-terminated string.
 unsafe fn langs<'a>(p: *const c_char) -> Vec<&'a str> {
+    // SAFETY: the caller's contract.
     unsafe { text(p) }.split(',').map(str::trim).filter(|c| !c.is_empty()).collect()
 }
 
@@ -161,25 +193,17 @@ pub unsafe extern "C" fn tinyasr_load(
 ) -> *mut Models {
     let r = (|| {
         // SAFETY: the caller passes valid (pointer, length) pairs.
-        let f = unsafe {
-            Files {
-                asr: bytes(asr, asr_len).ok_or("no recognizer model")?,
-                vad: bytes(vad, vad_len).ok_or("no VAD model")?,
-            }
-        };
+        let asr = unsafe { bytes(asr, asr_len) }.ok_or("no recognizer model")?;
+        // SAFETY: as above.
+        let vad = unsafe { bytes(vad, vad_len) }.ok_or("no VAD model")?;
+        let f = Files { asr, vad };
         Models::load(f)
     })();
     match r {
         Ok(m) => Box::into_raw(Box::new(m)),
         Err(e) => {
-            if !err.is_null() && err_len > 0 {
-                let n = e.len().min(err_len - 1);
-                // SAFETY: err has err_len bytes.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(e.as_ptr(), err as *mut u8, n);
-                    *err.add(n) = 0;
-                }
-            }
+            // SAFETY: err is null or has err_len bytes of room (tinyasr.h).
+            unsafe { copy_text(e, err, err_len) };
             core::ptr::null_mut()
         }
     }
@@ -204,14 +228,8 @@ pub unsafe extern "C" fn tinyasr_set_para(
     match m.set_para(data) {
         Ok(()) => 1,
         Err(e) => {
-            if !err.is_null() && err_len > 0 {
-                let n = e.len().min(err_len - 1);
-                // SAFETY: err has err_len bytes.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(e.as_ptr(), err as *mut u8, n);
-                    *err.add(n) = 0;
-                }
-            }
+            // SAFETY: err is null or has err_len bytes of room (tinyasr.h).
+            unsafe { copy_text(e, err, err_len) };
             0
         }
     }
@@ -251,6 +269,7 @@ struct User(*mut core::ffi::c_void);
 #[cfg(feature = "std")]
 unsafe impl Send for User {}
 #[cfg(feature = "std")]
+// SAFETY: as above, from several threads at once.
 unsafe impl Sync for User {}
 
 #[cfg(feature = "std")]
@@ -258,6 +277,22 @@ impl User {
     /// (a method: closures capture the whole wrapper, not its field)
     fn get(&self) -> *mut core::ffi::c_void {
         self.0
+    }
+}
+
+/// The host's parallel-for `f`, with its `user`, as the models take one.
+#[cfg(feature = "std")]
+fn host_parallel_for(f: ParallelFor, user: *mut core::ffi::c_void) -> impl Fn(usize, &(dyn Fn(usize) + Sync)) + Send + Sync + 'static {
+    let user = User(user);
+    move |n, task: &(dyn Fn(usize) + Sync)| {
+        unsafe extern "C" fn tramp(ctx: *mut core::ffi::c_void, i: usize) {
+            // SAFETY: ctx is the `&task` below, alive until the host's parallel-for returns.
+            let task = unsafe { &*(ctx as *const &(dyn Fn(usize) + Sync)) };
+            task(i);
+        }
+        let ctx = &task as *const &(dyn Fn(usize) + Sync) as *mut core::ffi::c_void;
+        // SAFETY: the host's function, with its pointer; it returns only when every task has run.
+        unsafe { f(user.get(), n, tramp, ctx) };
     }
 }
 
@@ -271,17 +306,7 @@ pub unsafe extern "C" fn tinyasr_set_parallel_for(m: *mut Models, f: Option<Para
             m.set_threads(1);
             return;
         };
-        let user = User(user);
-        m.set_parallel_for(threads as usize, move |n, task: &(dyn Fn(usize) + Sync)| {
-            unsafe extern "C" fn tramp(ctx: *mut core::ffi::c_void, i: usize) {
-                // SAFETY: ctx is the `&task` below, alive until the host's parallel-for returns.
-                let task = unsafe { &*(ctx as *const &(dyn Fn(usize) + Sync)) };
-                task(i);
-            }
-            let ctx = &task as *const &(dyn Fn(usize) + Sync) as *mut core::ffi::c_void;
-            // SAFETY: the host's function, with its pointer; it returns only when every task has run.
-            unsafe { f(user.get(), n, tramp, ctx) };
-        });
+        m.set_parallel_for(threads as usize, host_parallel_for(f, user));
     }
     #[cfg(not(feature = "std"))]
     let _ = (m, f, user, threads);
@@ -334,7 +359,9 @@ pub unsafe extern "C" fn tinyasr_session_new(
     if let Some(c) = clock {
         opt.clock = Some(Box::new(move || c()));
     }
-    let s = Session::new(m, &unsafe { langs(lang_list) }, opt);
+    // SAFETY: null or a NUL-terminated string, read during this call only.
+    let lang_list = unsafe { langs(lang_list) };
+    let s = Session::new(m, &lang_list, opt);
     Box::into_raw(Box::new(CSession { m, s, out: Vec::new() }))
 }
 
@@ -345,7 +372,9 @@ pub unsafe extern "C" fn tinyasr_session_push(s: *mut CSession, pcm: *const f32,
     let Some(s) = (unsafe { s.as_mut() }) else {
         return core::ptr::null();
     };
-    let e = events_json(&s.s.push(unsafe { samples(pcm, n) }));
+    // SAFETY: pcm is null or points to n floats, read during this call only.
+    let pcm = unsafe { samples(pcm, n) };
+    let e = events_json(&s.s.push(pcm));
     put(&mut s.out, &e)
 }
 
@@ -384,9 +413,12 @@ pub unsafe extern "C" fn tinyasr_file_new(m: *const Models, pcm: *const f32, n: 
     let Some(m): Option<&'static Models> = (unsafe { m.as_ref() }) else {
         return core::ptr::null_mut();
     };
+    // SAFETY: pcm is null or points to n floats, copied before the call returns.
     let x = unsafe { samples(pcm, n) };
     let beam = if beam > 0 { beam as usize } else { crate::DEFAULT_BEAM };
-    let f = Transcription::new(m, x, &unsafe { langs(lang_list) }, beam);
+    // SAFETY: null or a NUL-terminated string, read during this call only.
+    let lang_list = unsafe { langs(lang_list) };
+    let f = Transcription::new(m, x, &lang_list, beam);
     Box::into_raw(Box::new(CFile { m, f, out: Vec::new() }))
 }
 
@@ -406,20 +438,11 @@ pub unsafe extern "C" fn tinyasr_speech_new(vad: *const u8, vad_len: usize, pcm:
     };
     #[cfg(feature = "std")]
     if let Some(f) = f {
-        let user = User(user);
-        v.set_parallel_for(threads as usize, move |n, task: &(dyn Fn(usize) + Sync)| {
-            unsafe extern "C" fn tramp(ctx: *mut core::ffi::c_void, i: usize) {
-                // SAFETY: ctx is the `&task` below, alive until the host's parallel-for returns.
-                let task = unsafe { &*(ctx as *const &(dyn Fn(usize) + Sync)) };
-                task(i);
-            }
-            let ctx = &task as *const &(dyn Fn(usize) + Sync) as *mut core::ffi::c_void;
-            // SAFETY: the host's function, with its pointer; it returns only when every task has run.
-            unsafe { f(user.get(), n, tramp, ctx) };
-        });
+        v.set_parallel_for(threads as usize, host_parallel_for(f, user));
     }
     #[cfg(not(feature = "std"))]
     let _ = (&mut v, f, user, threads);
+    // SAFETY: pcm is null or points to n floats, copied before the call returns.
     let x = unsafe { samples(pcm, n) };
     Box::into_raw(Box::new(CSpeech(v.speech(x))))
 }
@@ -444,7 +467,9 @@ pub unsafe extern "C" fn tinyasr_file_new_speech(m: *const Models, s: *mut CSpee
         return core::ptr::null_mut();
     };
     let beam = if beam > 0 { beam as usize } else { crate::DEFAULT_BEAM };
-    let f = Transcription::with_speech(m, speech.0, &unsafe { langs(lang_list) }, beam);
+    // SAFETY: null or a NUL-terminated string, read during this call only.
+    let lang_list = unsafe { langs(lang_list) };
+    let f = Transcription::with_speech(m, speech.0, &lang_list, beam);
     Box::into_raw(Box::new(CFile { m, f, out: Vec::new() }))
 }
 
@@ -512,15 +537,19 @@ pub unsafe extern "C" fn tinyasr_encode_own(m: *const Models, feats: *const f32,
     let Some(m) = (unsafe { m.as_ref() }) else {
         return 0;
     };
-    if feats.is_null() || out.is_null() || crate::host::max_frames(frames).is_none() || lang as usize >= m.asr.lang_count() {
+    if !array(out, cap) || crate::host::max_frames(frames).is_none() || lang as usize >= m.asr.lang_count() {
         return 0;
     }
-    let x = unsafe { core::slice::from_raw_parts(feats, frames * 80) };
+    // SAFETY: null or frames x 80 floats, read during this call only; a product that overflows is refused.
+    let Some(x) = frames.checked_mul(80).and_then(|n| unsafe { values(feats, n) }) else {
+        return 0;
+    };
     let (enc, te) = m.with_threads(|| crate::host::with(None, || m.asr.encode_own(x, frames, lang as usize)));
     let n = te * m.asr.encoder_dim();
     if te == 0 || n > cap || n > enc.len() {
         return 0;
     }
+    // SAFETY: not null and aligned (`array`), cap >= n floats of room by the caller's contract.
     unsafe { core::slice::from_raw_parts_mut(out, n) }.copy_from_slice(&enc[..n]);
     te
 }
@@ -538,11 +567,28 @@ pub unsafe extern "C" fn tinyasr_prof_report(buf: *mut c_char, len: usize) {
     if buf.is_null() || len == 0 {
         return;
     }
-    let s = crate::prof::report();
-    let n = s.len().min(len - 1);
-    // SAFETY: buf points to len bytes (tinyasr.h); n < len.
-    unsafe {
-        core::ptr::copy_nonoverlapping(s.as_ptr() as *const c_char, buf, n);
-        *buf.add(n) = 0;
+    // SAFETY: buf points to len bytes (tinyasr.h).
+    unsafe { copy_text(&crate::prof::report(), buf, len) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What C can pass that is not an array, and error text cut to the buffer.
+    #[test]
+    fn bad_arrays_are_refused_and_text_is_cut() {
+        let floats = [0f32; 2];
+        let p = floats.as_ptr();
+        assert!(array(p, 2));
+        assert!(!array(core::ptr::null::<f32>(), 0));
+        assert!(!array(p.cast::<u8>().wrapping_add(1).cast::<f32>(), 1));
+        assert!(!array(p, usize::MAX / 2));
+        for (len, want) in [(8, &b"hello\0\x07\x07"[..]), (3, b"he\0\x07\x07\x07\x07\x07"), (0, &[7; 8])] {
+            let mut buf = [7u8; 8];
+            // SAFETY: buf has at least len bytes.
+            unsafe { copy_text("hello", buf.as_mut_ptr().cast(), len) };
+            assert_eq!(buf, want, "len {len}");
+        }
     }
 }
