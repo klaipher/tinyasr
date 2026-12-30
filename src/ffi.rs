@@ -602,25 +602,35 @@ mod tests {
 
     /// The entry points without a model, with what C can get wrong (Miri runs this).
     #[test]
-    #[allow(clippy::undocumented_unsafe_blocks, clippy::multiple_unsafe_ops_per_block)]
     fn the_c_interface_without_a_model() {
         let none = core::ptr::null::<u8>();
         let pcm = [0f32; 4];
-        unsafe {
-            let mut error = [7 as c_char; 16];
-            assert!(tinyasr_load(none, 0, none, 0, error.as_mut_ptr(), error.len()).is_null());
-            assert!(tinyasr_load(b"x".as_ptr(), 1, b"x".as_ptr(), 1, core::ptr::null_mut(), 0).is_null());
-            assert_eq!(tinyasr_lang_count(core::ptr::null()), 0);
-            assert_eq!(tinyasr_chunk_ms(core::ptr::null()), 0);
-            assert!(tinyasr_file_new(core::ptr::null(), pcm.as_ptr(), pcm.len(), core::ptr::null(), 1).is_null());
-            assert!(tinyasr_speech_new(none, 0, pcm.as_ptr(), pcm.len(), None, core::ptr::null_mut(), 1).is_null());
-            tinyasr_session_free(core::ptr::null_mut());
-            tinyasr_file_free(core::ptr::null_mut());
-            tinyasr_speech_free(core::ptr::null_mut());
-            tinyasr_free(core::ptr::null_mut());
-            let mut report = [7 as c_char; 8];
-            tinyasr_prof_report(report.as_mut_ptr(), report.len());
-            tinyasr_prof_report(core::ptr::null_mut(), 8);
-        }
+        let mut error = [7 as c_char; 16];
+        // SAFETY: NULL, or live values of this test with their lengths (or lengths and alignments the call must refuse before reading); handles are live or NULL.
+        assert!(unsafe { tinyasr_load(none, 0, none, 0, error.as_mut_ptr(), error.len()) }.is_null());
+        // SAFETY: as above.
+        assert!(unsafe { tinyasr_load(b"x".as_ptr(), 1, b"x".as_ptr(), 1, core::ptr::null_mut(), 0) }.is_null());
+        // SAFETY: as above.
+        assert_eq!(unsafe { tinyasr_lang_count(core::ptr::null()) }, 0);
+        // SAFETY: as above.
+        assert_eq!(unsafe { tinyasr_chunk_ms(core::ptr::null()) }, 0);
+        // SAFETY: as above.
+        assert!(unsafe { tinyasr_file_new(core::ptr::null(), pcm.as_ptr(), pcm.len(), core::ptr::null(), 1) }.is_null());
+        // SAFETY: as above.
+        assert!(unsafe { tinyasr_speech_new(none, 0, pcm.as_ptr(), pcm.len(), None, core::ptr::null_mut(), 1) }.is_null());
+        // SAFETY: as above.
+        unsafe { tinyasr_session_free(core::ptr::null_mut()) };
+        // SAFETY: as above.
+        unsafe { tinyasr_file_free(core::ptr::null_mut()) };
+        // SAFETY: as above.
+        unsafe { tinyasr_speech_free(core::ptr::null_mut()) };
+        // SAFETY: as above.
+        unsafe { tinyasr_free(core::ptr::null_mut()) };
+        let mut report = [7 as c_char; 8];
+        // SAFETY: as above.
+        unsafe { tinyasr_prof_report(report.as_mut_ptr(), report.len()) };
+        // SAFETY: as above.
+        unsafe { tinyasr_prof_report(core::ptr::null_mut(), 8) };
+        
     }
 }

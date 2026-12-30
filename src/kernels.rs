@@ -4434,6 +4434,7 @@ mod tests {
                     continue;
                 }
                 let (mut q, mut s, mut sum) = (vec![0i8; m * k], vec![0f32; m * ng], vec![0i32; m * ng]);
+                // SAFETY: the CPU has the level (checked above); the vectors were made with the sizes the kernel reads and writes.
                 unsafe {
                     if lvl == X86::Avx512 { x86::act_avx512(&a, m, k, g, &mut q, &mut s, &mut sum) } else { x86::act_avx(&a, m, k, g, &mut q, &mut s, &mut sum) }
                 }
@@ -4703,11 +4704,13 @@ mod tests {
                 rows(&a, k, &panel, &init, &mut want, stride, cols);
                 let mut got = vec![0f32; m * stride];
                 if lvl >= X86::Avx {
+                    // SAFETY: the CPU has the level (checked above); the vectors were made with the sizes the kernel reads and writes.
                     unsafe { x86::rows_avx(&a, k, &panel, &init, &mut got, stride, cols) };
                     assert!(got == want, "avx m{m} k{k}");
                 }
                 if lvl >= X86::Avx512 {
                     got.fill(0.0);
+                    // SAFETY: the CPU has the level (checked above); the vectors were made with the sizes the kernel reads and writes.
                     unsafe { x86::rows_avx512(&a, k, &panel, &init, &mut got, stride, cols) };
                     assert!(got == want, "avx512 m{m} k{k}");
                 }
@@ -4736,6 +4739,7 @@ mod tests {
                 }
                 let mut got = vec![0f32; m * n];
                 let (ap, qp, sp, bp, op) = (a.as_ptr(), q.q.as_ptr(), q.s.as_ptr(), bias.as_ptr(), got.as_mut_ptr());
+                // SAFETY: the CPU has the level (checked above); the vectors were made with the sizes the kernel reads and writes.
                 unsafe {
                     match (l, m) {
                         (X86::Avx, 1) => x86::q8p_avx::<1>(ap, k, qp, sp, bp, op, n),
@@ -4765,6 +4769,7 @@ mod tests {
                     continue;
                 }
                 let mut o = vec![0f32; m * w];
+                // SAFETY: the CPU has the level (checked above); the vectors were made with the sizes the kernel reads and writes.
                 unsafe {
                     if l == X86::Avx2 { x86::quant_avx2(&q, &a, m, &init, 0, np, &mut o, w) } else { x86::quant_avx512(&q, &a, m, &init, 0, np, &mut o, w) }
                 }
@@ -4784,6 +4789,7 @@ mod tests {
                 widen8_plain(int4, &w, &s, k, g, &mut want, c0);
                 if lvl >= X86::Avx2 {
                     let mut got = vec![0f32; k * NR];
+                    // SAFETY: the CPU has the level (checked above); the vectors were made with the sizes the kernel reads and writes.
                     unsafe { x86::widen8(int4, &w, &s, k, g, &mut got, c0) };
                     assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "widen8 k{k} g{g} int4 {int4}");
                 }
